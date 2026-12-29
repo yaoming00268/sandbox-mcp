@@ -1,0 +1,294 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    Desktop,
+    Offscreen,
+    Console,
+}
+
+impl Default for SandboxMode {
+    fn default() -> Self {
+        Self::Desktop
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityLevel {
+    Idle,
+    BelowNormal,
+    Normal,
+}
+
+impl Default for PriorityLevel {
+    fn default() -> Self {
+        Self::BelowNormal
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSandboxRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub mode: SandboxMode,
+    #[serde(default = "default_true")]
+    pub ui_limits: bool,
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub process_limit: Option<u32>,
+    #[serde(default)]
+    pub priority: PriorityLevel,
+    /// Explicit control over QT_QPA_FONTDIR injection (avoids PowerShell empty-env silent re-injection).
+    #[serde(default = "default_true")]
+    pub use_win_fonts: bool,
+    /// Optional QT_SCALE_FACTOR / DPI testing factor (e.g. 1.0, 1.25, 1.5).
+    #[serde(default)]
+    pub dpi_scale: Option<f64>,
+    /// Redirect APPDATA and LOCALAPPDATA inside the sandbox root.
+    #[serde(default)]
+    pub isolate_appdata: bool,
+    #[serde(default = "default_cargo_jobs")]
+    pub cargo_jobs: u32,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cargo_jobs() -> u32 {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxDirs {
+    pub root: String,
+    pub tmp: String,
+    pub config: String,
+    pub models: String,
+    pub drop: String,
+    pub shots: String,
+    pub appdata: String,
+    pub localappdata: String,
+}
+
+impl SandboxDirs {
+    pub fn from_root(root: &PathBuf) -> Self {
+        Self {
+            root: root.to_string_lossy().into_owned(),
+            tmp: root.join("tmp").to_string_lossy().into_owned(),
+            config: root.join("config").to_string_lossy().into_owned(),
+            models: root.join("models").to_string_lossy().into_owned(),
+            drop: root.join("drop").to_string_lossy().into_owned(),
+            shots: root.join("shots").to_string_lossy().into_owned(),
+            appdata: root.join("appdata").to_string_lossy().into_owned(),
+            localappdata: root.join("localappdata").to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn ensure_all(&self) -> std::io::Result<()> {
+        for p in [
+            &self.root,
+            &self.tmp,
+            &self.config,
+            &self.models,
+            &self.drop,
+            &self.shots,
+            &self.appdata,
+            &self.localappdata,
+        ] {
+            std::fs::create_dir_all(p)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxSummary {
+    pub sandbox_id: String,
+    pub name: String,
+    pub mode: SandboxMode,
+    pub desktop_name: Option<String>,
+    pub ui_limits: bool,
+    pub priority: PriorityLevel,
+    pub use_win_fonts: bool,
+    pub dpi_scale: Option<f64>,
+    pub isolate_appdata: bool,
+    pub cwd: Option<String>,
+    pub dirs: SandboxDirs,
+    pub created_at: String,
+    pub active_pids: usize,
+    pub cached_tags: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RectInfo {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub rect: RectInfo,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiElement {
+    pub tag: usize,
+    pub hwnd: u64,
+    pub parent_hwnd: u64,
+    pub class_name: String,
+    pub text: String,
+    pub role: String,
+    /// Bounding rectangle relative to the scanned top-level window's origin.
+    pub rect: RectInfo,
+    /// Center point relative to the scanned top-level window's origin.
+    pub center_x: i32,
+    pub center_y: i32,
+    pub visible: bool,
+    pub enabled: bool,
+    pub interactive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureResult {
+    pub hwnd: u64,
+    pub title: String,
+    pub path: String,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub method: String,
+    pub non_blank_ratio: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanUiResult {
+    pub hwnd: u64,
+    pub title: String,
+    pub window_rect: RectInfo,
+    pub elements: Vec<UiElement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<CaptureResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStats {
+    pub active_processes: u32,
+    pub total_processes: u32,
+    pub total_terminated_processes: u32,
+    pub peak_process_memory_bytes: usize,
+    pub peak_job_memory_bytes: usize,
+    pub pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTag {
+    pub tag: usize,
+    pub top_hwnd: u64,
+    pub hwnd: u64,
+    pub class_name: String,
+    pub center_x: i32,
+    pub center_y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MouseRequest {
+    pub sandbox_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub tag: Option<usize>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub to_tag: Option<usize>,
+    #[serde(default)]
+    pub to_x: Option<i32>,
+    #[serde(default)]
+    pub to_y: Option<i32>,
+    #[serde(default = "default_drag_steps")]
+    pub steps: u32,
+    #[serde(default)]
+    pub delta: Option<i32>,
+    /// "post" (default async PostMessageW) or "bm_click" (direct BM_CLICK for Win32 buttons).
+    #[serde(default = "default_button_mode")]
+    pub button_mode: String,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    #[serde(default = "default_post_delay")]
+    pub post_delay_ms: u64,
+}
+
+fn default_drag_steps() -> u32 {
+    8
+}
+
+fn default_button_mode() -> String {
+    "post".to_string()
+}
+
+fn default_post_delay() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyboardRequest {
+    pub sandbox_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub tag: Option<usize>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub hotkey: Option<String>,
+    #[serde(default = "default_post_delay")]
+    pub post_delay_ms: u64,
+}
