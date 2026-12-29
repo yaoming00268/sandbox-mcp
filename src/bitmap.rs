@@ -56,6 +56,45 @@ impl RgbaImage {
         }
     }
 
+    /// Fraction of sampled pixels differing from the most frequent quantized RGB bucket.
+    /// Returns `0.0` for solid black, solid white, or any flat single-color frame.
+    pub fn content_variance_ratio(&self) -> f32 {
+        let total = (self.width as usize) * (self.height as usize);
+        if total == 0 {
+            return 0.0;
+        }
+        let stride = (total / 20_000).max(1);
+        let mut counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+        let mut sampled = 0usize;
+        let mut max_count = 0usize;
+        let mut i = 0usize;
+        while i < total {
+            let off = i * 4;
+            // 5-5-5 RGB quantization avoids noise sensitivity while distinguishing UI colors
+            let rq = (self.data[off] >> 3) as u16;
+            let gq = (self.data[off + 1] >> 3) as u16;
+            let bq = (self.data[off + 2] >> 3) as u16;
+            let key = (rq << 10) | (gq << 5) | bq;
+            let c = counts.entry(key).or_insert(0);
+            *c += 1;
+            if *c > max_count {
+                max_count = *c;
+            }
+            sampled += 1;
+            i += stride;
+        }
+        if sampled == 0 {
+            0.0
+        } else {
+            1.0 - (max_count as f32 / sampled as f32)
+        }
+    }
+
+    /// True when the frame is effectively empty (all black) or flat single-color (e.g. white GL frame).
+    pub fn is_uniform_or_blank(&self) -> bool {
+        self.non_blank_ratio() < 0.005 || self.content_variance_ratio() < 0.005
+    }
+
     pub fn crop(&self, rect: &CropRect) -> Self {
         let x0 = rect.x.min(self.width.saturating_sub(1));
         let y0 = rect.y.min(self.height.saturating_sub(1));
@@ -256,5 +295,30 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
         '#' => [0b101, 0b111, 0b101, 0b111, 0b101],
         _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_uniform_and_blank_detection() {
+        let black = RgbaImage { width: 10, height: 10, data: vec![0, 0, 0, 255].repeat(100) };
+        assert!(black.is_uniform_or_blank());
+        assert_eq!(black.content_variance_ratio(), 0.0);
+
+        // Pure white frame previously fooled non_blank_ratio == 1.0
+        let white = RgbaImage { width: 10, height: 10, data: vec![255, 255, 255, 255].repeat(100) };
+        assert_eq!(white.non_blank_ratio(), 1.0);
+        assert!(white.is_uniform_or_blank());
+        assert_eq!(white.content_variance_ratio(), 0.0);
+
+        // Mixed UI-like frame
+        let mut mixed_data = vec![255, 255, 255, 255].repeat(80);
+        mixed_data.extend(vec![37, 99, 235, 255].repeat(20));
+        let mixed = RgbaImage { width: 10, height: 10, data: mixed_data };
+        assert!(!mixed.is_uniform_or_blank());
+        assert!((mixed.content_variance_ratio() - 0.2).abs() < 0.01);
     }
 }

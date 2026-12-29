@@ -154,6 +154,37 @@ fn build_env_map(req: &CreateSandboxRequest, dirs: &SandboxDirs) -> HashMap<Stri
         }
     }
 
+    if req.software_render {
+        set(&mut map, "LIBGL_ALWAYS_SOFTWARE", "1".into());
+        set(&mut map, "GALLIUM_DRIVER", "llvmpipe".into());
+        set(&mut map, "QT_OPENGL", "software".into());
+        set(&mut map, "QT_QUICK_BACKEND", "software".into());
+        set(&mut map, "QSG_RHI_BACKEND", "software".into());
+
+        let sw_flags = [
+            "--disable-gpu",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+        ];
+        let existing_key = map
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"))
+            .cloned();
+        let mut combined = existing_key
+            .and_then(|k| map.get(&k).cloned())
+            .unwrap_or_default();
+        for flag in sw_flags {
+            if !combined.split_whitespace().any(|tok| tok == flag) {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(flag);
+            }
+        }
+        set(&mut map, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
+    }
+
     map
 }
 
@@ -221,6 +252,7 @@ pub struct SandboxInstance {
     pub use_win_fonts: bool,
     pub dpi_scale: Option<f64>,
     pub isolate_appdata: bool,
+    pub software_render: bool,
     pub cwd: Option<String>,
     pub dirs: SandboxDirs,
     pub env_map: HashMap<String, String>,
@@ -243,6 +275,7 @@ impl SandboxInstance {
             use_win_fonts: self.use_win_fonts,
             dpi_scale: self.dpi_scale,
             isolate_appdata: self.isolate_appdata,
+            software_render: self.software_render,
             cwd: self.cwd.clone(),
             dirs: self.dirs.clone(),
             created_at: self.created_at.clone(),
@@ -519,6 +552,7 @@ impl SandboxManager {
             use_win_fonts: req.use_win_fonts,
             dpi_scale: req.dpi_scale,
             isolate_appdata: req.isolate_appdata,
+            software_render: req.software_render,
             cwd: req.cwd,
             dirs,
             env_map,
@@ -1029,5 +1063,43 @@ impl SandboxManager {
 impl Default for SandboxManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_software_render_env_injection_and_append() {
+        let mut req_env = HashMap::new();
+        req_env.insert("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".into(), "--lang=zh-CN".into());
+        let req = CreateSandboxRequest {
+            name: Some("sw_test".into()),
+            cwd: None,
+            root_dir: None,
+            mode: SandboxMode::Desktop,
+            ui_limits: true,
+            memory_limit_mb: None,
+            process_limit: None,
+            priority: PriorityLevel::BelowNormal,
+            use_win_fonts: false,
+            dpi_scale: Some(1.25),
+            isolate_appdata: false,
+            software_render: true,
+            cargo_jobs: 2,
+            env: req_env,
+        };
+        let dirs = SandboxDirs::from_root(&PathBuf::from(r"C:\tmp\sb_sw_test"));
+        let env = build_env_map(&req, &dirs);
+        assert_eq!(env.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("QT_OPENGL").map(String::as_str), Some("software"));
+        assert_eq!(env.get("QT_QUICK_BACKEND").map(String::as_str), Some("software"));
+        assert_eq!(env.get("QSG_RHI_BACKEND").map(String::as_str), Some("software"));
+        assert_eq!(env.get("GALLIUM_DRIVER").map(String::as_str), Some("llvmpipe"));
+        let wv = env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap();
+        assert!(wv.contains("--lang=zh-CN"));
+        assert!(wv.contains("--disable-gpu"));
+        assert!(wv.contains("--use-angle=swiftshader"));
     }
 }

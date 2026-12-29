@@ -31,6 +31,7 @@ fn tool_definitions() -> Value {
                     "use_win_fonts": { "type": "boolean", "default": true, "description": "Set false to strip QT_QPA_FONTDIR for fallback-font testing." },
                     "dpi_scale": { "type": "number", "description": "Optional QT_SCALE_FACTOR (e.g. 1.0, 1.25, 1.5)." },
                     "isolate_appdata": { "type": "boolean", "default": false },
+                    "software_render": { "type": "boolean", "default": false, "description": "Inject software-rasterizer env hints (LIBGL_ALWAYS_SOFTWARE, QT_OPENGL=software, WebView2 SwiftShader) so OpenGL/glow/WebView2 apps render non-white frames on a hidden desktop." },
                     "cargo_jobs": { "type": "integer", "default": 4 },
                     "env": { "type": "object" }
                 },
@@ -120,7 +121,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sandbox_screenshot",
-            "description": "Capture a window inside the hidden desktop via PrintWindow(PW_RENDERFULLCONTENT) with BitBlt fallback; supports crop, downscale, SoM annotation, and optional inline image block.",
+            "description": "Capture a window inside the hidden desktop via PrintWindow(PW_RENDERFULLCONTENT) with uniform/white-frame detection and PrintWindow(0)/WM_PRINT/BitBlt fallbacks; supports crop, downscale, SoM annotation, and optional inline image block.",
             "inputSchema": {
                 "type": "object",
                 "required": ["sandbox_id"],

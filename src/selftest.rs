@@ -219,6 +219,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         use_win_fonts: true,
         dpi_scale: None,
         isolate_appdata: false,
+        software_render: false,
         cargo_jobs: 2,
         env: Default::default(),
     })?;
@@ -331,6 +332,8 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         "scan_annotated_shot": scan.screenshot.map(|s| s.path),
         "after_shot": after_shot.path,
         "after_non_blank_ratio": after_shot.non_blank_ratio,
+        "after_content_variance_ratio": after_shot.content_variance_ratio,
+        "after_is_uniform": after_shot.is_uniform,
         "capture_method": after_shot.method,
         "cursor_before": [pt_before.x, pt_before.y],
         "cursor_after": [pt_after.x, pt_after.y],

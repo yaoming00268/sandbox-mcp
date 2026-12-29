@@ -48,6 +48,8 @@ const MK_MBUTTON: u32 = 0x0010;
 
 const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
 const EM_SETSEL: u32 = 0x00B1;
+const WM_PRINT: u32 = 0x0317;
+const PRF_ALL: isize = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -482,6 +484,27 @@ fn scan_ui_impl(hdesk: HDESK, hwnd_opt: Option<u64>, include_static: bool) -> Re
     Ok((win, elements))
 }
 
+fn capture_score(img: &RgbaImage) -> (u8, i32, i32) {
+    let non_uniform = u8::from(!img.is_uniform_or_blank());
+    let var_score = (img.content_variance_ratio() * 100_000.0) as i32;
+    let non_blank_score = (img.non_blank_ratio() * 10_000.0) as i32;
+    (non_uniform, var_score, non_blank_score)
+}
+
+fn consider_capture(
+    best: &mut Option<(RgbaImage, &'static str)>,
+    img: RgbaImage,
+    label: &'static str,
+) {
+    let replace = match best {
+        None => true,
+        Some((cur, _)) => capture_score(&img) > capture_score(cur),
+    };
+    if replace {
+        *best = Some((img, label));
+    }
+}
+
 fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static str)> {
     unsafe {
         let hdc_src = GetWindowDC(hwnd);
@@ -502,34 +525,41 @@ fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static 
         }
         let old = SelectObject(hdc_mem, hbmp);
 
-        // Try PW_RENDERFULLCONTENT first (best for GDI, Qt, DirectComposition, WebView2)
-        let mut method = "PrintWindow(PW_RENDERFULLCONTENT)";
-        let pw_ok = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
-        let mut rgba = extract_dib_rgba(hdc_mem, hbmp, w, h);
+        let mut best: Option<(RgbaImage, &'static str)> = None;
 
-        if pw_ok == 0 || rgba.as_ref().map(|img| img.non_blank_ratio() < 0.001).unwrap_or(true) {
-            let pw_basic = PrintWindow(hwnd, hdc_mem, 0);
-            if pw_basic != 0 {
-                if let Ok(img2) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                    if img2.non_blank_ratio() > rgba.as_ref().map(|r| r.non_blank_ratio()).unwrap_or(-1.0) {
-                        rgba = Ok(img2);
-                        method = "PrintWindow(0)";
-                    }
+        // 1. PW_RENDERFULLCONTENT (best for GDI, Qt, DirectComposition, WebView2)
+        if PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT) != 0 {
+            if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
+                consider_capture(&mut best, img, "PrintWindow(PW_RENDERFULLCONTENT)");
+            }
+        }
+
+        // 2. Fallback: classic PrintWindow(0) if missing or flat single-color (e.g. white GL frame)
+        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
+            if PrintWindow(hwnd, hdc_mem, 0) != 0 {
+                if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
+                    consider_capture(&mut best, img, "PrintWindow(0)");
                 }
             }
         }
 
-        if rgba.as_ref().map(|img| img.non_blank_ratio() < 0.001).unwrap_or(true) {
+        // 3. Fallback: WM_PRINT with full non-client/client/children flags
+        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
+            let _ = SendMessageW(hwnd, WM_PRINT, hdc_mem as usize, PRF_ALL);
+            if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
+                consider_capture(&mut best, img, "WM_PRINT");
+            }
+        }
+
+        // 4. Fallback: BitBlt from window DC
+        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
             let screen_dc = GetDC(hwnd);
             if !screen_dc.is_null() {
                 let bb = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, screen_dc, 0, 0, SRCCOPY);
                 ReleaseDC(hwnd, screen_dc);
                 if bb != 0 {
-                    if let Ok(img3) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                        if img3.non_blank_ratio() >= rgba.as_ref().map(|r| r.non_blank_ratio()).unwrap_or(-1.0) {
-                            rgba = Ok(img3);
-                            method = "BitBlt";
-                        }
+                    if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
+                        consider_capture(&mut best, img, "BitBlt");
                     }
                 }
             }
@@ -540,7 +570,7 @@ fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static 
         DeleteDC(hdc_mem);
         ReleaseDC(hwnd, hdc_src);
 
-        Ok((rgba?, method))
+        best.ok_or_else(|| anyhow!("all capture methods failed for HWND {}", hwnd as usize))
     }
 }
 
@@ -609,6 +639,8 @@ fn capture_impl(
     }
 
     let non_blank = img.non_blank_ratio();
+    let content_variance = img.content_variance_ratio();
+    let is_uniform = img.is_uniform_or_blank();
     let path = Path::new(save_path);
     img.save_png(path)?;
     let image_base64 = if return_base64 {
@@ -629,6 +661,8 @@ fn capture_impl(
         height: img.height,
         method: method.to_string(),
         non_blank_ratio: non_blank,
+        content_variance_ratio: content_variance,
+        is_uniform,
         image_base64,
     })
 }

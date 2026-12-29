@@ -18,6 +18,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
     let mut cwd: Option<String> = None;
     let mut use_win_fonts = true;
     let mut dpi_scale: Option<f64> = None;
+    let mut software_render = false;
     let mut timeout_ms = 300_000u64;
     let mut cmd_start = None;
 
@@ -48,6 +49,10 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
                 dpi_scale = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--software-render" => {
+                software_render = true;
+                i += 1;
+            }
             "--timeout-ms" if i + 1 < args.len() => {
                 timeout_ms = args[i + 1].parse().unwrap_or(timeout_ms);
                 i += 2;
@@ -63,7 +68,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
         .map(|s| args[s..].to_vec())
         .unwrap_or_default();
     if cmd.is_empty() {
-        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] -- <command...>");
+        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] [--software-render] -- <command...>");
         return Ok(2);
     }
 
@@ -80,6 +85,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
         use_win_fonts,
         dpi_scale,
         isolate_appdata: false,
+        software_render,
         cargo_jobs: 4,
         env: HashMap::new(),
     })?;

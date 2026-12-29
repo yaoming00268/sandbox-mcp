@@ -57,6 +57,10 @@ pub struct CreateSandboxRequest {
     /// Redirect APPDATA and LOCALAPPDATA inside the sandbox root.
     #[serde(default)]
     pub isolate_appdata: bool,
+    /// Inject software-rasterizer env hints (Mesa/Qt/WebView2 SwiftShader) so
+    /// OpenGL/glow/WebView2 apps can render non-white frames on a hidden desktop.
+    #[serde(default)]
+    pub software_render: bool,
     #[serde(default = "default_cargo_jobs")]
     pub cargo_jobs: u32,
     #[serde(default)]
@@ -125,6 +129,7 @@ pub struct SandboxSummary {
     pub use_win_fonts: bool,
     pub dpi_scale: Option<f64>,
     pub isolate_appdata: bool,
+    pub software_render: bool,
     pub cwd: Option<String>,
     pub dirs: SandboxDirs,
     pub created_at: String,
@@ -190,6 +195,8 @@ pub struct CaptureResult {
     pub height: u32,
     pub method: String,
     pub non_blank_ratio: f32,
+    pub content_variance_ratio: f32,
+    pub is_uniform: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_base64: Option<String>,
 }
