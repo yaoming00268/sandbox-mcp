@@ -25,8 +25,8 @@
 | `sandbox_screenshot` | `PrintWindow(PW_RENDERFULLCONTENT)` 截图（含**客户区**纯色/白屏检测 `client_is_uniform` / `client_content_variance_ratio`、`PrintWindow(0)`/`WM_PRINT`/`WM_PRINTCLIENT` 自动回退，以及硬件 OpenGL/WGL 共享内存镜像回退 `PrintWindow+GlMirror`；已移除会在隐藏桌面下泄漏宿主机真实桌面的 `BitBlt(GetDC)`），支持裁剪、降采样、SoM 标注与 inline `image` |
 | `sandbox_mouse` | 窗口相对坐标或 `#tag` 的零干扰鼠标操作（`click`/`double_click`/`right_click`/`middle_click`/`drag`/`scroll`，支持 `post`/`auto`/`bm_click`） |
 | `sandbox_keyboard` | 零干扰键盘输入（Unicode/中文 `type`、命名按键 `key`、组合键 `hotkey`） |
-| `sandbox_batch` | 单次工具调用执行多步 UI 动作并在末尾统一截图 |
-| `sandbox_file_ops` | 严格限制在沙箱根目录内的 `list`/`read`/`write`/`delete`（防路径穿越与符号链接逃逸） |
+| `sandbox_batch` | 单次工具调用执行多步 UI 动作并在末尾统一截图（支持 `include_image: true` 直接回传 MCP `image` 块） |
+| `sandbox_file_ops` | 严格限制在沙箱根目录内的 `list`/`read`/`read_image`/`write`/`delete`（防路径穿越与符号链接逃逸；`read` 自动识别 `png`/`jpg`/`webp`/`gif`/`bmp` 并以 MCP `image` 块返回，不再输出乱码） |
 | `sandbox_process` | 查询 Job Object 进程列表与峰值内存，按成员校验终结指定 PID 或全杀 |
 
 ## CLI 用法

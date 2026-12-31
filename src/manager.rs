@@ -190,6 +190,59 @@ fn build_env_map(req: &CreateSandboxRequest, dirs: &SandboxDirs) -> HashMap<Stri
     map
 }
 
+fn detect_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("bmp") => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn encode_image_file_response(target: &Path, bytes: &[u8], mime: &'static str) -> Result<Value> {
+    use base64::Engine;
+    const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        bail!(
+            "image '{}' is {} bytes (exceeds {} MB limit)",
+            target.display(),
+            bytes.len(),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(json!({
+        "ok": true,
+        "path": target.to_string_lossy(),
+        "size": bytes.len(),
+        "mime_type": mime,
+        "is_image": true,
+        "image_base64": b64
+    }))
+}
+
 fn encode_env_block(env_map: &HashMap<String, String>) -> Vec<u16> {
     let mut pairs: Vec<(&String, &String)> = env_map.iter().collect();
     pairs.sort_by_key(|(k, _)| k.to_ascii_lowercase());
@@ -979,7 +1032,14 @@ impl SandboxManager {
         })
     }
 
-    pub fn batch(&self, sandbox_id: &str, steps: &[Value], final_screenshot: bool, downscale: f32) -> Result<Value> {
+    pub fn batch(
+        &self,
+        sandbox_id: &str,
+        steps: &[Value],
+        final_screenshot: bool,
+        downscale: f32,
+        include_image: bool,
+    ) -> Result<Value> {
         let mut results = Vec::with_capacity(steps.len());
         for (idx, step) in steps.iter().enumerate() {
             let action = step
@@ -1058,7 +1118,7 @@ impl SandboxManager {
         }
 
         let shot = if final_screenshot {
-            Some(self.screenshot(sandbox_id, None, downscale, None, false, false)?)
+            Some(self.screenshot(sandbox_id, None, downscale, None, false, include_image)?)
         } else {
             None
         };
@@ -1095,6 +1155,9 @@ impl SandboxManager {
             }
             "read" => {
                 let bytes = std::fs::read(&target)?;
+                if let Some(mime) = detect_image_mime(&target, &bytes) {
+                    return encode_image_file_response(&target, &bytes, mime);
+                }
                 let max = 256 * 1024;
                 let truncated = bytes.len() > max;
                 let slice = if truncated { &bytes[..max] } else { &bytes[..] };
@@ -1105,6 +1168,12 @@ impl SandboxManager {
                     "truncated": truncated,
                     "content": String::from_utf8_lossy(slice)
                 }))
+            }
+            "read_image" => {
+                let bytes = std::fs::read(&target)?;
+                let mime = detect_image_mime(&target, &bytes)
+                    .ok_or_else(|| anyhow!("file '{}' is not a recognized image (png/jpg/webp/gif/bmp)", target.display()))?;
+                encode_image_file_response(&target, &bytes, mime)
             }
             "write" => {
                 if let Some(parent) = target.parent() {
@@ -1196,5 +1265,15 @@ mod tests {
         assert!(wv.contains("--lang=zh-CN"));
         assert!(wv.contains("--disable-gpu"));
         assert!(wv.contains("--use-angle=swiftshader"));
+    }
+
+    #[test]
+    fn test_detect_image_mime() {
+        assert_eq!(detect_image_mime(Path::new("a.bin"), b"\x89PNG\r\n\x1a\n1234"), Some("image/png"));
+        assert_eq!(detect_image_mime(Path::new("a.jpg"), b"\xFF\xD8\xFF\xE0"), Some("image/jpeg"));
+        assert_eq!(detect_image_mime(Path::new("a.bin"), b"RIFF1234WEBPxxxx"), Some("image/webp"));
+        assert_eq!(detect_image_mime(Path::new("a.bin"), b"GIF89a"), Some("image/gif"));
+        assert_eq!(detect_image_mime(Path::new("a.bin"), b"BM\x00\x00"), Some("image/bmp"));
+        assert_eq!(detect_image_mime(Path::new("note.txt"), b"hello"), None);
     }
 }

@@ -190,7 +190,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sandbox_batch",
-            "description": "Execute a sequence of UI actions (click, drag, scroll, type, key, hotkey, wait, scan_ui, screenshot) in one turn with optional final screenshot.",
+            "description": "Execute a sequence of UI actions (click, drag, scroll, type, key, hotkey, wait, scan_ui, screenshot) in one turn with optional final screenshot and inline MCP image block.",
             "inputSchema": {
                 "type": "object",
                 "required": ["sandbox_id", "steps"],
@@ -198,20 +198,21 @@ fn tool_definitions() -> Value {
                     "sandbox_id": { "type": "string" },
                     "steps": { "type": "array", "items": { "type": "object" } },
                     "final_screenshot": { "type": "boolean", "default": true },
-                    "downscale": { "type": "number", "default": 1.0 }
+                    "downscale": { "type": "number", "default": 1.0 },
+                    "include_image": { "type": "boolean", "default": false, "description": "Return final_screenshot inline as an MCP image/png content block." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "sandbox_file_ops",
-            "description": "List, read, write, or delete files strictly confined inside a sandbox's root directory.",
+            "description": "List, read, write, or delete files strictly confined inside a sandbox's root directory. 'read' auto-detects image files (png/jpg/webp/gif/bmp) and returns an MCP image content block instead of garbled text; 'read_image' requires an image file.",
             "inputSchema": {
                 "type": "object",
                 "required": ["sandbox_id", "op"],
                 "properties": {
                     "sandbox_id": { "type": "string" },
-                    "op": { "type": "string", "enum": ["list", "read", "write", "delete"] },
+                    "op": { "type": "string", "enum": ["list", "read", "read_image", "write", "delete"] },
                     "path": { "type": "string", "default": "." },
                     "content": { "type": "string" }
                 },
@@ -259,7 +260,7 @@ fn parse_cmd_vec(args: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn call_tool(mgr: &SandboxManager, name: &str, args: &Value) -> Result<(Value, Option<String>)> {
+fn call_tool(mgr: &SandboxManager, name: &str, args: &Value) -> Result<(Value, Option<(String, String)>)> {
     let sb_id = || {
         args.get("sandbox_id")
             .and_then(|v| v.as_str())
@@ -304,8 +305,12 @@ fn call_tool(mgr: &SandboxManager, name: &str, args: &Value) -> Result<(Value, O
             let downscale = args.get("downscale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             let inc_img = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut res = mgr.scan_ui(sb_id()?, hwnd, inc_static, annotate, downscale, inc_img)?;
-            let b64 = res.screenshot.as_mut().and_then(|s| s.image_base64.take());
-            Ok((serde_json::to_value(res)?, b64))
+            let img = res
+                .screenshot
+                .as_mut()
+                .and_then(|s| s.image_base64.take())
+                .map(|b64| ("image/png".to_string(), b64));
+            Ok((serde_json::to_value(res)?, img))
         }
         "sandbox_screenshot" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_u64());
@@ -321,8 +326,11 @@ fn call_tool(mgr: &SandboxManager, name: &str, args: &Value) -> Result<(Value, O
                 })
             });
             let mut res = mgr.screenshot(sb_id()?, hwnd, downscale, crop, annotate, inc_img)?;
-            let b64 = res.image_base64.take();
-            Ok((serde_json::to_value(res)?, b64))
+            let img = res
+                .image_base64
+                .take()
+                .map(|b64| ("image/png".to_string(), b64));
+            Ok((serde_json::to_value(res)?, img))
         }
         "sandbox_mouse" => {
             let req: MouseRequest = serde_json::from_value(args.clone())?;
@@ -339,13 +347,32 @@ fn call_tool(mgr: &SandboxManager, name: &str, args: &Value) -> Result<(Value, O
                 .ok_or_else(|| anyhow!("missing 'steps' array"))?;
             let final_shot = args.get("final_screenshot").and_then(|v| v.as_bool()).unwrap_or(true);
             let downscale = args.get("downscale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            Ok((mgr.batch(sb_id()?, steps, final_shot, downscale)?, None))
+            let inc_img = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut val = mgr.batch(sb_id()?, steps, final_shot, downscale, inc_img)?;
+            let img = val
+                .get_mut("final_screenshot")
+                .and_then(|s| s.as_object_mut())
+                .and_then(|m| m.remove("image_base64"))
+                .and_then(|v| v.as_str().map(|s| ("image/png".to_string(), s.to_string())));
+            Ok((val, img))
         }
         "sandbox_file_ops" => {
             let op = args.get("op").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing 'op'"))?;
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let content = args.get("content").and_then(|v| v.as_str());
-            Ok((mgr.file_ops(sb_id()?, op, path, content)?, None))
+            let mut val = mgr.file_ops(sb_id()?, op, path, content)?;
+            let img = val
+                .as_object_mut()
+                .and_then(|m| {
+                    let b64 = m.remove("image_base64")?.as_str()?.to_string();
+                    let mime = m
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png")
+                        .to_string();
+                    Some((mime, b64))
+                });
+            Ok((val, img))
         }
         "sandbox_process" => {
             let op = args.get("op").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing 'op'"))?;
@@ -428,11 +455,11 @@ pub fn run_stdio_server() -> Result<()> {
                             "type": "text",
                             "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
                         })];
-                        if let Some(b64) = maybe_img {
+                        if let Some((mime, b64)) = maybe_img {
                             content.push(json!({
                                 "type": "image",
                                 "data": b64,
-                                "mimeType": "image/png"
+                                "mimeType": mime
                             }));
                         }
                         json!({
