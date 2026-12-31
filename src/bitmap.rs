@@ -12,6 +12,13 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
+    pub fn clone_image(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            data: self.data.clone(),
+        }
+    }
     pub fn from_bgra_top_down(width: u32, height: u32, bgra: &[u8]) -> Self {
         let pixel_count = (width as usize) * (height as usize);
         let mut rgba = Vec::with_capacity(pixel_count * 4);
@@ -28,22 +35,68 @@ impl RgbaImage {
         }
     }
 
+    /// Convert OpenGL bottom-up RGBA8 buffer (`glReadPixels`) into top-down opaque RGBA8.
+    pub fn from_rgba_bottom_up(width: u32, height: u32, src: &[u8]) -> Self {
+        let row_bytes = (width as usize) * 4;
+        let mut rgba = vec![0u8; row_bytes * (height as usize)];
+        for y in 0..(height as usize) {
+            let src_y = (height as usize) - 1 - y;
+            let s0 = src_y * row_bytes;
+            let d0 = y * row_bytes;
+            if s0 + row_bytes <= src.len() {
+                rgba[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                for px in rgba[d0..d0 + row_bytes].chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            data: rgba,
+        }
+    }
+
+    /// Overwrite a sub-rectangle of `self` with pixels from `src` (clamped to bounds).
+    pub fn composite_at(&mut self, src: &RgbaImage, dst_x: u32, dst_y: u32) {
+        if dst_x >= self.width || dst_y >= self.height {
+            return;
+        }
+        let copy_w = src.width.min(self.width - dst_x) as usize;
+        let copy_h = src.height.min(self.height - dst_y) as usize;
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let src_off = row * (src.width as usize) * 4;
+            let dst_off = (((dst_y as usize) + row) * (self.width as usize) + (dst_x as usize)) * 4;
+            self.data[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src.data[src_off..src_off + row_bytes]);
+        }
+    }
+
     pub fn non_blank_ratio(&self) -> f32 {
-        let total = (self.width as usize) * (self.height as usize);
-        if total == 0 {
+        self.non_blank_ratio_in_rect(0, 0, self.width, self.height)
+    }
+
+    pub fn non_blank_ratio_in_rect(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+        let rx0 = x0.min(self.width);
+        let ry0 = y0.min(self.height);
+        let rx1 = x1.min(self.width);
+        let ry1 = y1.min(self.height);
+        if rx1 <= rx0 || ry1 <= ry0 {
             return 0.0;
         }
-        // Sample up to ~20k pixels evenly for fast sanity diagnostics
+        let rw = (rx1 - rx0) as usize;
+        let rh = (ry1 - ry0) as usize;
+        let total = rw * rh;
         let stride = (total / 20_000).max(1);
         let mut non_zero = 0usize;
         let mut sampled = 0usize;
         let mut i = 0usize;
         while i < total {
-            let off = i * 4;
-            let r = self.data[off];
-            let g = self.data[off + 1];
-            let b = self.data[off + 2];
-            if r != 0 || g != 0 || b != 0 {
+            let lx = (i % rw) as u32 + rx0;
+            let ly = (i / rw) as u32 + ry0;
+            let off = ((ly * self.width + lx) as usize) * 4;
+            if self.data[off] != 0 || self.data[off + 1] != 0 || self.data[off + 2] != 0 {
                 non_zero += 1;
             }
             sampled += 1;
@@ -59,17 +112,29 @@ impl RgbaImage {
     /// Fraction of sampled pixels differing from the most frequent quantized RGB bucket.
     /// Returns `0.0` for solid black, solid white, or any flat single-color frame.
     pub fn content_variance_ratio(&self) -> f32 {
-        let total = (self.width as usize) * (self.height as usize);
-        if total == 0 {
+        self.content_variance_ratio_in_rect(0, 0, self.width, self.height)
+    }
+
+    pub fn content_variance_ratio_in_rect(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+        let rx0 = x0.min(self.width);
+        let ry0 = y0.min(self.height);
+        let rx1 = x1.min(self.width);
+        let ry1 = y1.min(self.height);
+        if rx1 <= rx0 || ry1 <= ry0 {
             return 0.0;
         }
+        let rw = (rx1 - rx0) as usize;
+        let rh = (ry1 - ry0) as usize;
+        let total = rw * rh;
         let stride = (total / 20_000).max(1);
         let mut counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
         let mut sampled = 0usize;
         let mut max_count = 0usize;
         let mut i = 0usize;
         while i < total {
-            let off = i * 4;
+            let lx = (i % rw) as u32 + rx0;
+            let ly = (i / rw) as u32 + ry0;
+            let off = ((ly * self.width + lx) as usize) * 4;
             // 5-5-5 RGB quantization avoids noise sensitivity while distinguishing UI colors
             let rq = (self.data[off] >> 3) as u16;
             let gq = (self.data[off + 1] >> 3) as u16;
@@ -92,7 +157,12 @@ impl RgbaImage {
 
     /// True when the frame is effectively empty (all black) or flat single-color (e.g. white GL frame).
     pub fn is_uniform_or_blank(&self) -> bool {
-        self.non_blank_ratio() < 0.005 || self.content_variance_ratio() < 0.005
+        self.is_uniform_or_blank_in_rect(0, 0, self.width, self.height)
+    }
+
+    pub fn is_uniform_or_blank_in_rect(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+        self.non_blank_ratio_in_rect(x0, y0, x1, y1) < 0.005
+            || self.content_variance_ratio_in_rect(x0, y0, x1, y1) < 0.005
     }
 
     pub fn crop(&self, rect: &CropRect) -> Self {
@@ -320,5 +390,36 @@ mod tests {
         let mixed = RgbaImage { width: 10, height: 10, data: mixed_data };
         assert!(!mixed.is_uniform_or_blank());
         assert!((mixed.content_variance_ratio() - 0.2).abs() < 0.01);
+
+        // Simulated window with dark titlebar (rows 0..2) and pure white OpenGL client area (rows 2..10)
+        let mut gl_white = vec![255, 255, 255, 255].repeat(100);
+        for y in 0..2 {
+            for x in 0..10 {
+                let off = (y * 10 + x) * 4;
+                gl_white[off] = 40;
+                gl_white[off + 1] = 40;
+                gl_white[off + 2] = 40;
+            }
+        }
+        let img = RgbaImage { width: 10, height: 10, data: gl_white };
+        assert!(!img.is_uniform_or_blank()); // fooled if checking whole window
+        assert!(img.is_uniform_or_blank_in_rect(1, 2, 9, 9)); // client area IS white!
+    }
+
+    #[test]
+    fn test_bottom_up_and_composite() {
+        // 2x2 bottom-up RGBA: bottom row red, top row blue
+        let raw = vec![
+            255, 0, 0, 0,  255, 0, 0, 0,
+            0, 0, 255, 0,  0, 0, 255, 0,
+        ];
+        let gl = RgbaImage::from_rgba_bottom_up(2, 2, &raw);
+        assert_eq!(&gl.data[0..4], &[0, 0, 255, 255]); // top row is now blue, opaque
+        assert_eq!(&gl.data[8..12], &[255, 0, 0, 255]); // bottom row is now red, opaque
+
+        let mut base = RgbaImage { width: 4, height: 4, data: vec![255, 255, 255, 255].repeat(16) };
+        base.composite_at(&gl, 1, 1);
+        assert_eq!(&base.data[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[0, 0, 255, 255]);
+        assert_eq!(&base.data[(2 * 4 + 1) * 4..(2 * 4 + 1) * 4 + 4], &[255, 0, 0, 255]);
     }
 }

@@ -197,6 +197,8 @@ pub struct CaptureResult {
     pub non_blank_ratio: f32,
     pub content_variance_ratio: f32,
     pub is_uniform: bool,
+    pub client_content_variance_ratio: f32,
+    pub client_is_uniform: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_base64: Option<String>,
 }

@@ -160,6 +160,8 @@ fn build_env_map(req: &CreateSandboxRequest, dirs: &SandboxDirs) -> HashMap<Stri
         set(&mut map, "QT_OPENGL", "software".into());
         set(&mut map, "QT_QUICK_BACKEND", "software".into());
         set(&mut map, "QSG_RHI_BACKEND", "software".into());
+        set(&mut map, "QSG_RENDER_LOOP", "basic".into());
+        set(&mut map, "SDL_RENDER_DRIVER", "software".into());
 
         let sw_flags = [
             "--disable-gpu",
@@ -199,6 +201,92 @@ fn encode_env_block(env_map: &HashMap<String, String>) -> Vec<u16> {
     }
     wide.push(0);
     wide
+}
+
+fn find_gl_mirror_dll() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let cand = dir.join("sandbox_gl_mirror.dll");
+    if cand.is_file() {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+/// Load `sandbox_gl_mirror.dll` into a suspended child process before `ResumeThread`.
+fn try_inject_gl_mirror(h_proc: HANDLE) -> Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{
+        VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::Threading::CreateRemoteThread;
+
+    extern "system" {
+        fn WriteProcessMemory(
+            h_process: HANDLE,
+            lp_base_address: *mut std::ffi::c_void,
+            lp_buffer: *const std::ffi::c_void,
+            n_size: usize,
+            lp_number_of_bytes_written: *mut usize,
+        ) -> i32;
+    }
+
+    let Some(dll_path) = find_gl_mirror_dll() else {
+        return Ok(());
+    };
+    let path_w = to_wide_null(&dll_path.to_string_lossy());
+    let byte_len = path_w.len() * 2;
+
+    unsafe {
+        let remote = VirtualAllocEx(
+            h_proc,
+            std::ptr::null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if remote.is_null() {
+            bail!("VirtualAllocEx failed ({})", GetLastError());
+        }
+        let mut written = 0usize;
+        if WriteProcessMemory(
+            h_proc,
+            remote,
+            path_w.as_ptr() as *const _,
+            byte_len,
+            &mut written,
+        ) == 0
+        {
+            VirtualFreeEx(h_proc, remote, 0, MEM_RELEASE);
+            bail!("WriteProcessMemory failed ({})", GetLastError());
+        }
+
+        let k32 = GetModuleHandleW(to_wide_null("kernel32.dll").as_ptr());
+        let Some(load_lib) = GetProcAddress(k32, b"LoadLibraryW\0".as_ptr()) else {
+            VirtualFreeEx(h_proc, remote, 0, MEM_RELEASE);
+            bail!("GetProcAddress(LoadLibraryW) failed");
+        };
+        type ThreadProc = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+        let start: ThreadProc = std::mem::transmute(load_lib);
+        let h_thread = CreateRemoteThread(
+            h_proc,
+            std::ptr::null(),
+            0,
+            Some(start),
+            remote,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h_thread.is_null() {
+            VirtualFreeEx(h_proc, remote, 0, MEM_RELEASE);
+            bail!("CreateRemoteThread failed ({})", GetLastError());
+        }
+        let _ = WaitForSingleObject(h_thread, 3000);
+        CloseHandle(h_thread);
+        VirtualFreeEx(h_proc, remote, 0, MEM_RELEASE);
+    }
+    Ok(())
 }
 
 fn priority_flag(p: PriorityLevel) -> u32 {
@@ -460,6 +548,13 @@ impl SandboxInstance {
                 }
             }
             return Err(e);
+        }
+
+        // For hidden-desktop GUI apps with software_render enabled, attach the
+        // lightweight GL framebuffer mirror DLL so hardware OpenGL/WGL ICDs
+        // (which DWM skips on inactive desktops) can still be captured cleanly.
+        if self.mode == SandboxMode::Desktop && self.software_render && !capture_output {
+            let _ = try_inject_gl_mirror(pi.hProcess);
         }
 
         unsafe {

@@ -333,6 +333,8 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         "after_shot": after_shot.path,
         "after_non_blank_ratio": after_shot.non_blank_ratio,
         "after_content_variance_ratio": after_shot.content_variance_ratio,
+        "after_client_content_variance_ratio": after_shot.client_content_variance_ratio,
+        "after_client_is_uniform": after_shot.client_is_uniform,
         "after_is_uniform": after_shot.is_uniform,
         "capture_method": after_shot.method,
         "cursor_before": [pt_before.x, pt_before.y],

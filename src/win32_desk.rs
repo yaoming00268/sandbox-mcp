@@ -14,14 +14,18 @@ use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, POINT, RECT, WPARAM};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    SRCCOPY,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    GetDIBits, GetWindowDC, InvalidateRect, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+};
+use windows_sys::Win32::System::Memory::{
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, EnumDesktopWindows, SetThreadDesktop, HDESK,
@@ -32,7 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetWindowRect,
+    ChildWindowFromPointEx, EnumChildWindows, GetClassNameW, GetClientRect, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, PostMessageW, SendMessageW, BM_CLICK, CWP_SKIPINVISIBLE,
     CWP_SKIPTRANSPARENT, PW_RENDERFULLCONTENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
@@ -49,7 +53,30 @@ const MK_MBUTTON: u32 = 0x0010;
 const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
 const EM_SETSEL: u32 = 0x00B1;
 const WM_PRINT: u32 = 0x0317;
+const WM_PRINTCLIENT: u32 = 0x0318;
 const PRF_ALL: isize = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020;
+const PRF_CLIENT_ALL: isize = 0x0004 | 0x0008 | 0x0010;
+
+const GL_MIRROR_MAGIC: u32 = 0x474C_4D52; // "GLMR"
+const GL_MIRROR_HEADER_SIZE: usize = 64;
+const GL_MIRROR_MAX_PIXEL_BYTES: usize = 3840 * 2160 * 4;
+const GL_MIRROR_MAP_BYTES: usize = GL_MIRROR_HEADER_SIZE + GL_MIRROR_MAX_PIXEL_BYTES;
+
+#[repr(C)]
+struct GlMirrorHeader {
+    magic: u32,
+    version: u32,
+    req_seq: AtomicU32,
+    ack_seq: AtomicU32,
+    frame_seq: AtomicU32,
+    width: u32,
+    height: u32,
+    format: u32,
+    data_len: u32,
+    pid: u32,
+    write_lock: AtomicU32,
+    reserved: [u32; 5],
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -484,28 +511,177 @@ fn scan_ui_impl(hdesk: HDESK, hwnd_opt: Option<u64>, include_static: bool) -> Re
     Ok((win, elements))
 }
 
-fn capture_score(img: &RgbaImage) -> (u8, i32, i32) {
-    let non_uniform = u8::from(!img.is_uniform_or_blank());
-    let var_score = (img.content_variance_ratio() * 100_000.0) as i32;
-    let non_blank_score = (img.non_blank_ratio() * 10_000.0) as i32;
-    (non_uniform, var_score, non_blank_score)
+fn client_box_in_window(hwnd: HWND, win_rect: &RectInfo) -> (u32, u32, u32, u32) {
+    let mut cr: RECT = unsafe { zeroed() };
+    let mut pt = POINT { x: 0, y: 0 };
+    let ok_cr = unsafe { GetClientRect(hwnd, &mut cr) } != 0;
+    let ok_pt = unsafe { ClientToScreen(hwnd, &mut pt) } != 0;
+    let w = win_rect.w.max(1) as u32;
+    let h = win_rect.h.max(1) as u32;
+    if !ok_cr || !ok_pt || cr.right <= 0 || cr.bottom <= 0 {
+        return (0, 0, w, h);
+    }
+    let x0 = (pt.x - win_rect.x).max(0) as u32;
+    let y0 = (pt.y - win_rect.y).max(0) as u32;
+    let x1 = x0.saturating_add(cr.right as u32).min(w);
+    let y1 = y0.saturating_add(cr.bottom as u32).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        (0, 0, w, h)
+    } else {
+        (x0, y0, x1, y1)
+    }
+}
+
+fn capture_score(img: &RgbaImage, cbox: (u32, u32, u32, u32)) -> (u8, i32, u8, i32) {
+    let (x0, y0, x1, y1) = cbox;
+    let client_non_uniform = u8::from(!img.is_uniform_or_blank_in_rect(x0, y0, x1, y1));
+    let client_var = (img.content_variance_ratio_in_rect(x0, y0, x1, y1) * 100_000.0) as i32;
+    let full_non_uniform = u8::from(!img.is_uniform_or_blank());
+    let full_var = (img.content_variance_ratio() * 100_000.0) as i32;
+    (client_non_uniform, client_var, full_non_uniform, full_var)
 }
 
 fn consider_capture(
     best: &mut Option<(RgbaImage, &'static str)>,
     img: RgbaImage,
     label: &'static str,
+    cbox: (u32, u32, u32, u32),
 ) {
     let replace = match best {
         None => true,
-        Some((cur, _)) => capture_score(&img) > capture_score(cur),
+        Some((cur, _)) => capture_score(&img, cbox) > capture_score(cur, cbox),
     };
     if replace {
         *best = Some((img, label));
     }
 }
 
-fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static str)> {
+fn try_read_gl_mirror_hwnd(hwnd: HWND) -> Option<RgbaImage> {
+    unsafe {
+        let name = format!("Local\\SandboxMcpGl_{:x}", hwnd as usize);
+        let name_w = to_wide_null(&name);
+        let handle: HANDLE = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_w.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, GL_MIRROR_MAP_BYTES);
+        let ptr = view.Value as *mut u8;
+        if ptr.is_null() {
+            CloseHandle(handle);
+            return None;
+        }
+
+        let hdr = &*(ptr as *const GlMirrorHeader);
+        if hdr.magic != GL_MIRROR_MAGIC {
+            let _ = UnmapViewOfFile(view);
+            CloseHandle(handle);
+            return None;
+        }
+
+        // Request a fresh frame from the hook on next SwapBuffers, nudging a repaint without stealing focus.
+        let prev_frame = hdr.frame_seq.load(Ordering::Acquire);
+        let req = hdr.req_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < deadline {
+            if hdr.ack_seq.load(Ordering::Acquire) == req
+                || hdr.frame_seq.load(Ordering::Acquire) != prev_frame
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        // Read frame consistently via seqlock
+        let mut out: Option<RgbaImage> = None;
+        for _ in 0..8 {
+            let s1 = hdr.write_lock.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let w = hdr.width;
+            let h = hdr.height;
+            let len = hdr.data_len as usize;
+            let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            if w >= 4 && h >= 4 && len == expected && len <= GL_MIRROR_MAX_PIXEL_BYTES {
+                let slice = std::slice::from_raw_parts(ptr.add(GL_MIRROR_HEADER_SIZE), len);
+                let img = RgbaImage::from_rgba_bottom_up(w, h, slice);
+                let s2 = hdr.write_lock.load(Ordering::Acquire);
+                if s1 == s2 {
+                    out = Some(img);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let _ = UnmapViewOfFile(view);
+        CloseHandle(handle);
+        out
+    }
+}
+
+fn try_apply_gl_mirror(
+    hwnd: HWND,
+    win_rect: &RectInfo,
+    cbox: (u32, u32, u32, u32),
+    base: &mut Option<(RgbaImage, &'static str)>,
+) {
+    // 1. Top-level window OpenGL mirror (raw WGL, GLFW, SDL, Qt QOpenGLWidget, glow/egui)
+    if let Some(gl_img) = try_read_gl_mirror_hwnd(hwnd) {
+        if !gl_img.is_uniform_or_blank() {
+            if let Some((ref mut frame, _)) = base {
+                frame.composite_at(&gl_img, cbox.0, cbox.1);
+                let next = frame.clone_image();
+                *base = Some((next, "PrintWindow+GlMirror"));
+            } else {
+                *base = Some((gl_img, "GlMirror"));
+            }
+            return;
+        }
+    }
+
+    // 2. Embedded child-HWND OpenGL viewport (e.g. CAD/3D editor canvas inside Win32 frame)
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe {
+        EnumChildWindows(hwnd, Some(enum_child_cb), &mut children as *mut _ as LPARAM);
+    }
+    let mut composited_any = false;
+    for child in children {
+        if unsafe { IsWindowVisible(child) == 0 } {
+            continue;
+        }
+        if let Some(gl_img) = try_read_gl_mirror_hwnd(child) {
+            if gl_img.is_uniform_or_blank() {
+                continue;
+            }
+            let cr = get_window_rect_info(child);
+            let dx = (cr.x - win_rect.x).max(0) as u32;
+            let dy = (cr.y - win_rect.y).max(0) as u32;
+            if let Some((ref mut frame, _)) = base {
+                frame.composite_at(&gl_img, dx, dy);
+                composited_any = true;
+            }
+        }
+    }
+    if composited_any {
+        if let Some((ref frame, _)) = base {
+            let next = frame.clone_image();
+            *base = Some((next, "PrintWindow+ChildGlMirror"));
+        }
+    }
+}
+
+fn capture_hwnd_rgba(hwnd: HWND, win_rect: &RectInfo, w: u32, h: u32) -> Result<((RgbaImage, &'static str), (u32, u32, u32, u32))> {
+    let cbox = client_box_in_window(hwnd, win_rect);
+    let client_needs_fallback = |b: &Option<(RgbaImage, &'static str)>| {
+        b.as_ref()
+            .map(|(img, _)| img.is_uniform_or_blank_in_rect(cbox.0, cbox.1, cbox.2, cbox.3))
+            .unwrap_or(true)
+    };
+
     unsafe {
         let hdc_src = GetWindowDC(hwnd);
         if hdc_src.is_null() {
@@ -527,41 +703,36 @@ fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static 
 
         let mut best: Option<(RgbaImage, &'static str)> = None;
 
-        // 1. PW_RENDERFULLCONTENT (best for GDI, Qt, DirectComposition, WebView2)
+        // 1. PW_RENDERFULLCONTENT (best for GDI, QtQuick/D3D11, Mesa software GL, WebView2 SwiftShader)
         if PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT) != 0 {
             if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                consider_capture(&mut best, img, "PrintWindow(PW_RENDERFULLCONTENT)");
+                consider_capture(&mut best, img, "PrintWindow(PW_RENDERFULLCONTENT)", cbox);
             }
         }
 
-        // 2. Fallback: classic PrintWindow(0) if missing or flat single-color (e.g. white GL frame)
-        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
+        // 2. Fallback: classic PrintWindow(0) if client area is still blank or flat single-color
+        if client_needs_fallback(&best) {
             if PrintWindow(hwnd, hdc_mem, 0) != 0 {
                 if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                    consider_capture(&mut best, img, "PrintWindow(0)");
+                    consider_capture(&mut best, img, "PrintWindow(0)", cbox);
                 }
             }
         }
 
         // 3. Fallback: WM_PRINT with full non-client/client/children flags
-        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
+        if client_needs_fallback(&best) {
             let _ = SendMessageW(hwnd, WM_PRINT, hdc_mem as usize, PRF_ALL);
             if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                consider_capture(&mut best, img, "WM_PRINT");
+                consider_capture(&mut best, img, "WM_PRINT", cbox);
             }
         }
 
-        // 4. Fallback: BitBlt from window DC
-        if best.as_ref().map(|(img, _)| img.is_uniform_or_blank()).unwrap_or(true) {
-            let screen_dc = GetDC(hwnd);
-            if !screen_dc.is_null() {
-                let bb = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, screen_dc, 0, 0, SRCCOPY);
-                ReleaseDC(hwnd, screen_dc);
-                if bb != 0 {
-                    if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
-                        consider_capture(&mut best, img, "BitBlt");
-                    }
-                }
+        // 4. Fallback: WM_PRINTCLIENT (never BitBlt(GetDC(hwnd)) — on an inactive hidden desktop
+        //    BitBlt reads straight through to the user's real desktop!).
+        if client_needs_fallback(&best) {
+            let _ = SendMessageW(hwnd, WM_PRINTCLIENT, hdc_mem as usize, PRF_CLIENT_ALL);
+            if let Ok(img) = extract_dib_rgba(hdc_mem, hbmp, w, h) {
+                consider_capture(&mut best, img, "WM_PRINTCLIENT", cbox);
             }
         }
 
@@ -570,7 +741,13 @@ fn capture_hwnd_rgba(hwnd: HWND, w: u32, h: u32) -> Result<(RgbaImage, &'static 
         DeleteDC(hdc_mem);
         ReleaseDC(hwnd, hdc_src);
 
-        best.ok_or_else(|| anyhow!("all capture methods failed for HWND {}", hwnd as usize))
+        // 5. Fallback for hardware OpenGL/WGL ICDs on hidden desktop: read sandbox GL mirror shm.
+        if client_needs_fallback(&best) {
+            try_apply_gl_mirror(hwnd, win_rect, cbox, &mut best);
+        }
+
+        let chosen = best.ok_or_else(|| anyhow!("all capture methods failed for HWND {}", hwnd as usize))?;
+        Ok((chosen, cbox))
     }
 }
 
@@ -608,6 +785,7 @@ unsafe fn extract_dib_rgba(
 extern "system" {
     fn PrintWindow(hwnd: HWND, hdc_blt: windows_sys::Win32::Graphics::Gdi::HDC, n_flags: u32) -> i32;
     fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> i32;
+    fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> i32;
 }
 
 fn capture_impl(
@@ -624,9 +802,11 @@ fn capture_impl(
     let h = win.rect.h.max(1) as u32;
     let hwnd = win.hwnd as usize as HWND;
 
-    let (mut img, method) = capture_hwnd_rgba(hwnd, w, h)?;
+    let ((mut img, method), cbox) = capture_hwnd_rgba(hwnd, &win.rect, w, h)?;
     let orig_w = img.width;
     let orig_h = img.height;
+    let client_content_variance = img.content_variance_ratio_in_rect(cbox.0, cbox.1, cbox.2, cbox.3);
+    let client_is_uniform = img.is_uniform_or_blank_in_rect(cbox.0, cbox.1, cbox.2, cbox.3);
 
     if let Some(els) = annotate_elements {
         img.draw_som_tags(els);
@@ -640,7 +820,8 @@ fn capture_impl(
 
     let non_blank = img.non_blank_ratio();
     let content_variance = img.content_variance_ratio();
-    let is_uniform = img.is_uniform_or_blank();
+    let full_is_uniform = img.is_uniform_or_blank();
+    let is_uniform = full_is_uniform || (crop.is_none() && client_is_uniform);
     let path = Path::new(save_path);
     img.save_png(path)?;
     let image_base64 = if return_base64 {
@@ -663,6 +844,8 @@ fn capture_impl(
         non_blank_ratio: non_blank,
         content_variance_ratio: content_variance,
         is_uniform,
+        client_content_variance_ratio: client_content_variance,
+        client_is_uniform,
         image_base64,
     })
 }

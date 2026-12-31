@@ -22,7 +22,7 @@
 | `sandbox_launch` | 将 GUI/后台进程直接启动到私有隐藏桌面，可选等待首窗出现 |
 | `sandbox_windows` | 仅枚举沙箱隐藏桌面内的顶层窗口 |
 | `sandbox_scan_ui` | 扫描子控件生成 SoM 编号标签并可选输出标注 PNG |
-| `sandbox_screenshot` | `PrintWindow(PW_RENDERFULLCONTENT)` 截图（含纯色/白屏检测 `is_uniform` 与 `PrintWindow(0)`/`WM_PRINT`/`BitBlt` 自动回退），支持裁剪、降采样、SoM 标注与 inline `image` |
+| `sandbox_screenshot` | `PrintWindow(PW_RENDERFULLCONTENT)` 截图（含**客户区**纯色/白屏检测 `client_is_uniform` / `client_content_variance_ratio`、`PrintWindow(0)`/`WM_PRINT`/`WM_PRINTCLIENT` 自动回退，以及硬件 OpenGL/WGL 共享内存镜像回退 `PrintWindow+GlMirror`；已移除会在隐藏桌面下泄漏宿主机真实桌面的 `BitBlt(GetDC)`），支持裁剪、降采样、SoM 标注与 inline `image` |
 | `sandbox_mouse` | 窗口相对坐标或 `#tag` 的零干扰鼠标操作（`click`/`double_click`/`right_click`/`middle_click`/`drag`/`scroll`，支持 `post`/`auto`/`bm_click`） |
 | `sandbox_keyboard` | 零干扰键盘输入（Unicode/中文 `type`、命名按键 `key`、组合键 `hotkey`） |
 | `sandbox_batch` | 单次工具调用执行多步 UI 动作并在末尾统一截图 |
@@ -52,4 +52,7 @@ cargo build --release --offline
 
 - 经典 Win32 子控件支持完整的 `EnumChildWindows` SoM 编号标签；Qt6 / WebView2 等自绘（alien widget）窗口请结合 `sandbox_screenshot` + 窗口相对坐标 `(x, y)` 点击（已实测 Qt6 `QPushButton` 与 `QLineEdit` 中文输入均在隐藏桌面下正常生效）。
 - 依赖 Windows Job Object UI 限制的沙箱内进程无法读写宿主机剪贴板；如需在隐藏桌面内使用 `Ctrl+V`，请改用 `sandbox_keyboard(action="type")` 直接输入文本。
-- 硬件 OpenGL / `glow` / WebView2 窗口在非活动隐藏桌面下若截图出现纯白/纯色帧（`is_uniform: true`），`sandbox_screenshot` 会自动回退尝试 `PrintWindow(0)` → `WM_PRINT` → `BitBlt`；若仍因无活动交换链导致白屏，可在 `sandbox_create` 中开启 `software_render: true`（或 CLI `--software-render`）注入软件光栅化环境变量（`LIBGL_ALWAYS_SOFTWARE=1`、`GALLIUM_DRIVER=llvmpipe`、`QT_OPENGL=software`、`QSG_RHI_BACKEND=software` 及 WebView2 SwiftShader 参数）。
+- 硬件 OpenGL / `glow` / WebView2 窗口在非活动隐藏桌面下若截图出现纯白/纯色客户区（`client_is_uniform: true` / `is_uniform: true`），`sandbox_screenshot` 会自动回退尝试 `PrintWindow(0)` → `WM_PRINT` → `WM_PRINTCLIENT` → `GlMirror`。在 `sandbox_create` 中开启 `software_render: true`（或 CLI `--software-render`）后：
+  1. 注入软件光栅化环境变量（`QT_OPENGL=software`、`QT_QUICK_BACKEND=software`、`QSG_RHI_BACKEND=software`、`QSG_RENDER_LOOP=basic`、`SDL_RENDER_DRIVER=software`、`LIBGL_ALWAYS_SOFTWARE=1`、`GALLIUM_DRIVER=llvmpipe` 及 WebView2 SwiftShader 参数）；
+  2. 若同目录存在 `sandbox_gl_mirror.dll`（随 `cargo build --workspace --release --offline` 一并编译，仅 ~126 KB），在 `CreateProcessW` 挂起态自动注入，挂钩 `gdi32full.dll!SwapBuffers` 与 `opengl32.dll!wglSwapBuffers`，通过 `Local\SandboxMcpGl_<hwnd_hex>` seqlock 共享内存按需 `glReadPixels` 回读真实 OpenGL 帧并合成进 `PrintWindow` 客户区（支持 OpenGL 1.1–4.6 硬件 ICD，全程不干扰用户桌面/焦点/鼠标）。
+  3. **安全修复**：移除了 `BitBlt(GetDC(hwnd))` 回退，彻底杜绝隐藏桌面下误读宿主机真实桌面像素的问题。
