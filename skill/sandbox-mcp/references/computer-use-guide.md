@@ -1,6 +1,19 @@
-# `sandbox-mcp` Computer Use Guide (v0.2.0)
+# `sandbox-mcp` Computer Use Guide (v0.2.2)
 
 All Computer Use operations execute strictly inside a private Windows hidden desktop (`WinSta0\SandboxMcp_<id>`) using `PostMessageW`, `SendMessageW`, `PrintWindow`, and `SetWindowPos(..., SWP_NOACTIVATE)`. The host user's cursor, foreground window, focus, and clipboard are never touched.
+
+## 0. Built-In Leak-Free Screenshot Tool (`window` / `fullscreen` / `region`)
+
+Never rely on native `BitBlt(GetDC(0))` / `ImageGrab.grab()` / `mss` inside a hidden-desktop sandbox — they return blank frames or leak pixels from the host desktop. Use the built-in capture tool instead:
+
+- **MCP `sandbox_screenshot`**:
+  - `mode: "window"` (with optional `title_contains`, `class_name`, `pid`, `client_only: true`).
+  - `mode: "fullscreen"` (full `(0, 0, screen_w, screen_h)` virtual screen canvas composited bottom-to-top; pass `fit_windows: true` for tight bounding box around open windows).
+  - `mode: "region"` (rectangle `{ x, y, w, h }` or `{ x1, y1, x2, y2 }`, `relative_to: "screen" | "window"`, `coord_space: "pixel" | "normalized_1000"`).
+- **In-sandbox CLI shim** (automatically placed at `<root>/bin/sandbox-capture.cmd` and prepended to `PATH`):
+  - `sandbox-capture window --client-only --out "%SANDBOX_MCP_SHOTS%\win.png"`
+  - `sandbox-capture fullscreen --out "%SANDBOX_MCP_SHOTS%\full.png"`
+  - `sandbox-capture region --rect 100,80,640,480 --relative-to screen --out "%SANDBOX_MCP_SHOTS%\reg.png"`
 
 ## 1. Unified Observe-Act-Observe (`sandbox_computer_use`)
 

@@ -458,6 +458,73 @@ pub fn run_selftest() -> Result<serde_json::Value> {
     )?;
 
     let after_shot = mgr.screenshot(&sb_id, Some(scan.hwnd), 1.0, None, false, false)?;
+
+    // Built-in capture verification: window(client_only), fullscreen, region, and in-sandbox `sandbox-capture`
+    let win_client_shot = mgr.capture(
+        &sb_id,
+        &crate::models::CaptureRequest {
+            mode: "window".into(),
+            hwnd: Some(scan.hwnd),
+            client_only: true,
+            ..Default::default()
+        },
+    )?;
+    let full_shot = mgr.capture(
+        &sb_id,
+        &crate::models::CaptureRequest {
+            mode: "fullscreen".into(),
+            fit_windows: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let wx = win_resize["window"]["x"].as_i64().unwrap_or(0) as i32;
+    let wy = win_resize["window"]["y"].as_i64().unwrap_or(0) as i32;
+    let ww = win_resize["window"]["w"].as_i64().unwrap_or(460) as i32;
+    let wh = win_resize["window"]["h"].as_i64().unwrap_or(260) as i32;
+    let reg_shot = mgr.capture(
+        &sb_id,
+        &crate::models::CaptureRequest {
+            mode: "region".into(),
+            relative_to: Some("screen".into()),
+            region: Some(crate::models::CaptureRegion {
+                x: Some(wx),
+                y: Some(wy),
+                w: Some(ww),
+                h: Some(wh),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )?;
+    let in_sb_cmd = format!(
+        "sandbox-capture fullscreen --out %SANDBOX_MCP_SHOTS%\\in_sb_full.png && sandbox-capture region --rect {wx},{wy},{ww},{wh} --out %SANDBOX_MCP_SHOTS%\\in_sb_reg.png && sandbox-capture window --client-only --out %SANDBOX_MCP_SHOTS%\\in_sb_win.png"
+    );
+    let in_sb_exec = mgr.exec(&sb_id, &["cmd".into(), "/c".into(), in_sb_cmd], None, 15_000, 16_384, None)?;
+    let is_valid_png = |p: &Path| {
+        std::fs::read(p)
+            .map(|b| b.len() > 64 && b.starts_with(b"\x89PNG\r\n\x1a\n"))
+            .unwrap_or(false)
+    };
+    let shots_dir = Path::new(&summary.dirs.shots);
+    let in_sb_ok = in_sb_exec.exit_code == 0
+        && is_valid_png(&shots_dir.join("in_sb_full.png"))
+        && is_valid_png(&shots_dir.join("in_sb_reg.png"))
+        && is_valid_png(&shots_dir.join("in_sb_win.png"));
+    let full_rect = full_shot.window_rect.as_ref();
+    let builtin_capture_passed = win_client_shot.capture_mode.as_deref() == Some("window")
+        && win_client_shot.non_blank_ratio > 0.05
+        && win_client_shot.height < after_shot.height
+        && full_shot.capture_mode.as_deref() == Some("fullscreen")
+        && full_rect.map(|r| r.x == 0 && r.y == 0).unwrap_or(false)
+        && full_shot.width >= 1280
+        && full_shot.height >= 720
+        && full_shot.non_blank_ratio > 0.05
+        && reg_shot.capture_mode.as_deref() == Some("region")
+        && reg_shot.width as i32 == ww
+        && reg_shot.height as i32 == wh
+        && reg_shot.non_blank_ratio > 0.05
+        && in_sb_ok;
+
     let state_raw = std::fs::read_to_string(&state_file).unwrap_or_default();
     let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap_or(json!({}));
     let clicks = state_json["clicks"].as_u64().unwrap_or(0);
@@ -602,6 +669,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         && win_resize["ok"].as_bool().unwrap_or(false)
         && parallel_passed
         && audio_mute_passed
+        && builtin_capture_passed
         && pt_before.x == pt_after.x
         && pt_before.y == pt_after.y
         && fg_before == fg_after;
@@ -634,6 +702,12 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         "audio_endpoints_count": audio_endpoints,
         "audio_pid_muted_in_mixer": audio_pid_muted,
         "audio_guard_stats": audio_stats,
+        "builtin_capture_passed": builtin_capture_passed,
+        "win_client_shot_dims": [win_client_shot.width, win_client_shot.height],
+        "fullscreen_shot_dims": [full_shot.width, full_shot.height],
+        "region_shot_dims": [reg_shot.width, reg_shot.height],
+        "in_sandbox_capture_exit": in_sb_exec.exit_code,
+        "in_sandbox_capture_ok": in_sb_ok,
         "active_sandboxes_after": mgr.list().len(),
         "cursor_before": [pt_before.x, pt_before.y],
         "cursor_after": [pt_after.x, pt_after.y],

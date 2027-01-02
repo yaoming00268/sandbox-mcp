@@ -3,8 +3,8 @@
 use crate::daemon;
 use crate::manager::SandboxManager;
 use crate::models::{
-    ClipboardRequest, CreateSandboxRequest, CropRect, KeyboardRequest, MouseRequest,
-    ParallelTaskSpec, SandboxMode, WaitRequest, WindowOpRequest,
+    CaptureRegion, CaptureRequest, ClipboardRequest, CreateSandboxRequest, CropRect,
+    KeyboardRequest, MouseRequest, ParallelTaskSpec, SandboxMode, WaitRequest, WindowOpRequest,
 };
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
@@ -177,14 +177,37 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sandbox_screenshot",
-            "description": "Capture a window or composite hidden desktop (scope='window'|'desktop') with uniform/white-frame detection, GlMirror fallback, optional coordinate grid (pixel or normalized_1000), and virtual cursor reticle.",
+            "description": "Built-in leak-free screenshot tool for hidden desktops supporting mode='window' (optional client_only), 'fullscreen'/'desktop' (virtual screen or tight fit_windows composite), and 'region' (xywh or x1y1x2y2, screen- or window-relative, pixel or normalized_1000 coords). Never leaks the host desktop via BitBlt.",
             "inputSchema": {
                 "type": "object",
                 "required": ["sandbox_id"],
                 "properties": {
                     "sandbox_id": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window" },
+                    "mode": { "type": "string", "enum": ["window", "fullscreen", "desktop", "region"], "description": "Screenshot mode (overrides scope if provided)." },
+                    "scope": { "type": "string", "enum": ["window", "desktop", "fullscreen", "region"], "default": "window" },
                     "hwnd": { "type": "integer" },
+                    "title_contains": { "type": "string" },
+                    "class_name": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "client_only": { "type": "boolean", "default": false },
+                    "fit_windows": { "type": "boolean", "description": "For fullscreen/desktop mode: true fits bounding box around visible windows; false captures full (0,0,screen_w,screen_h) canvas." },
+                    "region": {
+                        "type": "object",
+                        "description": "Region rectangle: either {x, y, w, h} or {x1, y1, x2, y2}.",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "w": { "type": "integer" },
+                            "h": { "type": "integer" },
+                            "x1": { "type": "integer" },
+                            "y1": { "type": "integer" },
+                            "x2": { "type": "integer" },
+                            "y2": { "type": "integer" }
+                        }
+                    },
+                    "relative_to": { "type": "string", "enum": ["screen", "window"] },
+                    "coord_space": { "type": "string", "enum": ["pixel", "normalized_1000"], "default": "pixel" },
+                    "save_path": { "type": "string", "description": "Optional sandbox-confined output PNG path." },
                     "downscale": { "type": "number", "default": 1.0 },
                     "crop": {
                         "type": "object",
@@ -319,7 +342,21 @@ fn tool_definitions() -> Value {
                     "hotkey": { "type": "string" },
                     "coord_space": { "type": "string", "enum": ["pixel", "normalized_1000"], "default": "normalized_1000" },
                     "observe": { "type": "string", "enum": ["screenshot", "scan_ui", "none"], "default": "screenshot" },
-                    "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window" },
+                    "scope": { "type": "string", "enum": ["window", "desktop", "fullscreen", "region"], "default": "window" },
+                    "client_only": { "type": "boolean", "default": false },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "w": { "type": "integer" },
+                            "h": { "type": "integer" },
+                            "x1": { "type": "integer" },
+                            "y1": { "type": "integer" },
+                            "x2": { "type": "integer" },
+                            "y2": { "type": "integer" }
+                        }
+                    },
                     "grid": { "type": "boolean", "default": false },
                     "grid_normalized": { "type": "boolean", "default": true },
                     "show_cursor": { "type": "boolean", "default": true },
@@ -493,14 +530,20 @@ pub fn call_tool(
             Ok((serde_json::to_value(res)?, img))
         }
         "sandbox_screenshot" => {
-            let hwnd = args.get("hwnd").and_then(|v| v.as_u64());
-            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("window");
-            let downscale = args.get("downscale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            let annotate = args.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
-            let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
-            let grid_norm = args.get("grid_normalized").and_then(|v| v.as_bool()).unwrap_or(false);
-            let show_cursor = args.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(false);
-            let inc_img = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mode = args
+                .get("mode")
+                .or_else(|| args.get("scope"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("window")
+                .to_string();
+            let scope_opt = args.get("scope").and_then(|v| v.as_str());
+            let fit_windows = args.get("fit_windows").and_then(|v| v.as_bool()).or_else(|| {
+                if args.get("mode").is_none() && scope_opt == Some("desktop") {
+                    Some(true)
+                } else {
+                    None
+                }
+            });
             let crop = args.get("crop").and_then(|c| {
                 Some(CropRect {
                     x: c.get("x")?.as_u64()? as u32,
@@ -509,17 +552,35 @@ pub fn call_tool(
                     h: c.get("h")?.as_u64()? as u32,
                 })
             });
-            let mut res = mgr.screenshot_ext(
+            let region: Option<CaptureRegion> = args
+                .get("region")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let mut res = mgr.capture(
                 sb_id()?,
-                hwnd,
-                scope,
-                downscale,
-                crop,
-                annotate,
-                grid,
-                grid_norm,
-                show_cursor,
-                inc_img,
+                &CaptureRequest {
+                    mode,
+                    hwnd: args.get("hwnd").and_then(|v| v.as_u64()),
+                    title_contains: args.get("title_contains").and_then(|v| v.as_str()).map(String::from),
+                    class_name: args.get("class_name").and_then(|v| v.as_str()).map(String::from),
+                    pid: args.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    client_only: args.get("client_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                    fit_windows,
+                    region,
+                    relative_to: args.get("relative_to").and_then(|v| v.as_str()).map(String::from),
+                    coord_space: args
+                        .get("coord_space")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pixel")
+                        .to_string(),
+                    save_path: args.get("save_path").and_then(|v| v.as_str()).map(String::from),
+                    crop,
+                    downscale: args.get("downscale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    annotate: args.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false),
+                    grid: args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false),
+                    grid_normalized: args.get("grid_normalized").and_then(|v| v.as_bool()).unwrap_or(false),
+                    show_cursor: args.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(false),
+                    include_image: args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(false),
+                },
             )?;
             let img = res
                 .image_base64

@@ -1,9 +1,17 @@
-# sandbox-mcp (v0.2.1)
+# sandbox-mcp (v0.2.2)
 
-轻量级 Rust **MCP Server + 本地 TCP Daemon + 全功能 CLI**，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制 + WASAPI 按进程实时静音守卫**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中**并行运行多沙箱/多项目测试**并执行**完整零干扰 Computer Use**，**全程零弹窗、零抢焦点、零鼠标漂移、零宿主机剪贴板污染、默认静音不打扰宿主机音频**。
+轻量级 Rust **MCP Server + 本地 TCP Daemon + 全功能 CLI**，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制 + WASAPI 按进程实时静音守卫 + 内置零泄漏三模式截图引擎**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中**并行运行多沙箱/多项目测试**并执行**完整零干扰 Computer Use**，**全程零弹窗、零抢焦点、零鼠标漂移、零宿主机剪贴板污染、默认静音不打扰宿主机音频、绝不泄漏宿主机桌面像素**。
 
 - 仓库：https://github.com/yaoming00268/sandbox-mcp
-- 发布包：`sandbox-mcp-v0.2.1-win64.zip`（含 `sandbox-mcp.exe`、`sandbox_gl_mirror.dll`、`install.ps1` 及完整 Skill 包）
+- 发布包：`sandbox-mcp-v0.2.2-win64.zip`（含 `sandbox-mcp.exe`、`sandbox_gl_mirror.dll`、`install.ps1` 及完整 Skill 包）
+
+## v0.2.2 内置截图工具（避免原生截图泄漏/白屏）
+
+- **统一内置三模式截图**（MCP `sandbox_screenshot`、CLI `capture` / `screenshot`、沙箱内命令 **`sandbox-capture`**）：
+  - **窗口截图 (`window`)**：支持 `hwnd`/`title_contains`/`class_name`/`pid` 筛选与 `client_only` 纯客户区裁剪；
+  - **全屏截图 (`fullscreen` / `desktop`)**：在隐藏桌面按 Z 序合成所有可见窗口至完整 `(0, 0, screen_w, screen_h)` 画布（零窗口时也返回干净深色底板，可选 `fit_windows` 紧凑外框）；
+  - **矩形截图 (`region` / `rect`)**：支持 `{x,y,w,h}` 与 `{x1,y1,x2,y2}`、`relative_to: "screen" | "window"` 及 `pixel` / `normalized_1000` 坐标，负边界（如 Win11 不可见边框）精确裁剪不偏移。
+- **沙箱内直连**：自动在 `<root>/bin/sandbox-capture.cmd` 生成轻量垫片并置顶加入沙箱 `PATH`（导出 `SANDBOX_MCP_EXE`/`SANDBOX_MCP_BIN`），沙箱内脚本可直接调用 `sandbox-capture window|fullscreen|region --out ...`，全程走当前线程隐藏桌面 `PrintWindow` / `GlMirror`，不启动嵌套 Daemon，也不调用 `BitBlt(GetDC)`。
 
 ## v0.2.1 修复与核心特性
 
@@ -48,7 +56,7 @@
 | | `sandbox_windows` | 枚举隐藏桌面内的顶层窗口 |
 | | `sandbox_window` | 零干扰窗口管理（`focus`/`move`/`resize`/`set_bounds`/`minimize`/`maximize`/`restore`/`close`/`info`/`find`/`read_text`） |
 | | `sandbox_scan_ui` | 扫描子控件生成 SoM 编号标签 `#1`/`#2` 与标注 PNG |
-| | `sandbox_screenshot` | `window`/`desktop` 合成截图（客户区白屏检测、`GlMirror` 回退、网格与光标准星） |
+| | `sandbox_screenshot` | 内置三模式截图：`window`（支持 `client_only`）/ `fullscreen` / `region`（支持 `xywh`/`x1y1x2y2`、`screen`/`window`、网格、光标准星与 `GlMirror` 回退） |
 | | `sandbox_mouse` | 零干扰鼠标（`click`/`double_click`/`triple_click`/`right_click`/`middle_click`/`move`/`hover`/`down`/`up`/`drag`/`scroll`/`hscroll`） |
 | | `sandbox_keyboard` | 零干扰键盘（`type`/`key`/`key_down`/`key_up`/`hotkey`，完整 VK 与扫描码） |
 | | `sandbox_wait` | 智能等待（`window`/`ui`/`visual_change`/`idle`/`exit`） |

@@ -68,15 +68,35 @@ impl RgbaImage {
 
     /// Overwrite a sub-rectangle of `self` with pixels from `src` (clamped to bounds).
     pub fn composite_at(&mut self, src: &RgbaImage, dst_x: u32, dst_y: u32) {
-        if dst_x >= self.width || dst_y >= self.height {
+        self.composite_signed(src, dst_x as i32, dst_y as i32);
+    }
+
+    /// Overwrite a sub-rectangle of `self` with pixels from `src`, clipping
+    /// negative `dst_x`/`dst_y` (e.g. Win11 DWM invisible borders at `x = -7`
+    /// or partially off-screen windows) without shifting pixel coordinates.
+    pub fn composite_signed(&mut self, src: &RgbaImage, dst_x: i32, dst_y: i32) {
+        if self.width == 0 || self.height == 0 || src.width == 0 || src.height == 0 {
             return;
         }
-        let copy_w = src.width.min(self.width - dst_x) as usize;
-        let copy_h = src.height.min(self.height - dst_y) as usize;
+        let src_x0 = if dst_x < 0 { (-dst_x) as i64 } else { 0 };
+        let src_y0 = if dst_y < 0 { (-dst_y) as i64 } else { 0 };
+        let dx0 = dst_x.max(0) as i64;
+        let dy0 = dst_y.max(0) as i64;
+        if src_x0 >= src.width as i64
+            || src_y0 >= src.height as i64
+            || dx0 >= self.width as i64
+            || dy0 >= self.height as i64
+        {
+            return;
+        }
+        let copy_w = (src.width as i64 - src_x0).min(self.width as i64 - dx0) as usize;
+        let copy_h = (src.height as i64 - src_y0).min(self.height as i64 - dy0) as usize;
         let row_bytes = copy_w * 4;
         for row in 0..copy_h {
-            let src_off = row * (src.width as usize) * 4;
-            let dst_off = (((dst_y as usize) + row) * (self.width as usize) + (dst_x as usize)) * 4;
+            let sy = (src_y0 as usize) + row;
+            let dy = (dy0 as usize) + row;
+            let src_off = (sy * (src.width as usize) + (src_x0 as usize)) * 4;
+            let dst_off = (dy * (self.width as usize) + (dx0 as usize)) * 4;
             self.data[dst_off..dst_off + row_bytes]
                 .copy_from_slice(&src.data[src_off..src_off + row_bytes]);
         }
@@ -614,5 +634,34 @@ mod tests {
 
         let small = RgbaImage::new_filled(10, 10, [20, 20, 20, 255]);
         assert_eq!(a.diff_ratio(&small), 1.0);
+    }
+
+    #[test]
+    fn test_composite_signed_negative_offsets() {
+        let mut canvas = RgbaImage::new_filled(4, 4, [0, 0, 0, 255]);
+        // 3x3 src: row 0 red, row 1 green, row 2 blue; col 0 dimmed, col 1 mid, col 2 bright
+        let mut src = RgbaImage::new_filled(3, 3, [0, 0, 0, 255]);
+        for y in 0..3u32 {
+            for x in 0..3u32 {
+                let off = ((y * 3 + x) * 4) as usize;
+                src.data[off] = (y == 0) as u8 * ((x + 1) as u8 * 80);
+                src.data[off + 1] = (y == 1) as u8 * ((x + 1) as u8 * 80);
+                src.data[off + 2] = (y == 2) as u8 * ((x + 1) as u8 * 80);
+                src.data[off + 3] = 255;
+            }
+        }
+        // Clip 1 pixel off left and 1 pixel off top
+        canvas.composite_signed(&src, -1, -1);
+        // Canvas (0,0) should be src (1,1) = green 160
+        assert_eq!(&canvas.data[0..4], &[0, 160, 0, 255]);
+        // Canvas (1,0) should be src (2,1) = green 240
+        assert_eq!(&canvas.data[4..8], &[0, 240, 0, 255]);
+        // Canvas (2,0) untouched = black
+        assert_eq!(&canvas.data[8..12], &[0, 0, 0, 255]);
+        // Canvas (0,1) should be src (1,2) = blue 160
+        assert_eq!(&canvas.data[(1 * 4) * 4..(1 * 4) * 4 + 4], &[0, 0, 160, 255]);
+        // Right/bottom overflow safely clipped
+        canvas.composite_signed(&src, 3, 3);
+        assert_eq!(&canvas.data[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4], &[80, 0, 0, 255]);
     }
 }

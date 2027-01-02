@@ -8,7 +8,7 @@
 //!     to the sandbox's private hidden desktop (`WinSta0\SandboxMcp_<id>`).
 
 use crate::bitmap::RgbaImage;
-use crate::models::{CropRect, RectInfo, UiElement, WindowInfo};
+use crate::models::{CaptureRegion, CaptureResult, CropRect, RectInfo, UiElement, WindowInfo};
 use anyhow::{anyhow, bail, Result};
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
@@ -68,6 +68,8 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const HWND_TOP: HWND = std::ptr::null_mut();
 const PRF_ALL: isize = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020;
 const PRF_CLIENT_ALL: isize = 0x0004 | 0x0008 | 0x0010;
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
 
 const GL_MIRROR_MAGIC: u32 = 0x474C_4D52; // "GLMR"
 const GL_MIRROR_HEADER_SIZE: usize = 64;
@@ -153,6 +155,28 @@ pub struct WindowOpSpec {
     pub h: Option<i32>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CaptureSpec {
+    pub mode: String,
+    pub hwnd: Option<u64>,
+    pub title_contains: Option<String>,
+    pub class_name: Option<String>,
+    pub pid: Option<u32>,
+    pub client_only: bool,
+    pub fit_windows: Option<bool>,
+    pub region: Option<CaptureRegion>,
+    pub relative_to: Option<String>,
+    pub coord_space: String,
+    pub crop: Option<CropRect>,
+    pub save_path: String,
+    pub downscale: f32,
+    pub annotate_elements: Option<Vec<UiElement>>,
+    pub draw_grid: bool,
+    pub grid_normalized: bool,
+    pub cursor_pos: Option<(i32, i32)>,
+    pub return_base64: bool,
+}
+
 enum DeskCmd {
     ListWindows {
         include_hidden: bool,
@@ -162,6 +186,10 @@ enum DeskCmd {
         hwnd: Option<u64>,
         include_static: bool,
         reply: Sender<Result<(WindowInfo, Vec<UiElement>)>>,
+    },
+    CaptureUnified {
+        spec: CaptureSpec,
+        reply: Sender<Result<CaptureResult>>,
     },
     Capture {
         hwnd: Option<u64>,
@@ -175,6 +203,7 @@ enum DeskCmd {
         return_base64: bool,
         reply: Sender<Result<crate::models::CaptureResult>>,
     },
+    #[allow(dead_code)]
     CaptureDesktop {
         save_path: String,
         downscale: f32,
@@ -263,6 +292,14 @@ impl HiddenDesktop {
         rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
     }
 
+    pub fn capture_unified(&self, spec: CaptureSpec) -> Result<CaptureResult> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(DeskCmd::CaptureUnified { spec, reply: rtx })
+            .map_err(|_| anyhow!("hidden desktop worker closed"))?;
+        rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
+    }
+
     pub fn capture(
         &self,
         hwnd: Option<u64>,
@@ -293,6 +330,7 @@ impl HiddenDesktop {
         rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
     }
 
+    #[allow(dead_code)]
     pub fn capture_desktop(
         &self,
         save_path: String,
@@ -403,6 +441,9 @@ fn desktop_worker_main(short_name: &str, init_tx: Sender<Result<()>>, rx: Receiv
                 reply,
             } => {
                 let _ = reply.send(scan_ui_impl(hdesk, hwnd, include_static));
+            }
+            DeskCmd::CaptureUnified { spec, reply } => {
+                let _ = reply.send(capture_unified_impl(hdesk, spec));
             }
             DeskCmd::Capture {
                 hwnd,
@@ -938,6 +979,442 @@ extern "system" {
     ) -> i32;
     fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
     fn IsIconic(hwnd: HWND) -> i32;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn GetThreadDesktop(dw_thread_id: u32) -> HDESK;
+}
+
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+/// Capture directly on the calling thread's current Win32 desktop.
+/// Used by in-sandbox `sandbox-capture` so sandboxed processes can take
+/// leak-free `window` / `fullscreen` / `region` screenshots without touching
+/// native `BitBlt(GetDC)` or spawning a host daemon.
+pub fn capture_current_desktop(spec: CaptureSpec) -> Result<CaptureResult> {
+    let hdesk = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if hdesk.is_null() {
+        bail!("GetThreadDesktop failed (error {})", unsafe { GetLastError() });
+    }
+    capture_unified_impl(hdesk, spec)
+}
+
+fn screen_metrics_dims() -> (i32, i32) {
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1280);
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720);
+    (sw, sh)
+}
+
+fn rects_intersect(a: &RectInfo, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    a.x < bx + bw && a.x + a.w > bx && a.y < by + bh && a.y + a.h > by
+}
+
+fn finalize_capture_image(
+    mut img: RgbaImage,
+    save_path: &str,
+    crop: Option<&CropRect>,
+    downscale: f32,
+    draw_grid: bool,
+    grid_normalized: bool,
+    cursor_pos: Option<(i32, i32)>,
+    return_base64: bool,
+) -> Result<(RgbaImage, Option<String>, f32, f32, bool)> {
+    if draw_grid {
+        img.draw_coord_grid(grid_normalized, 100);
+    }
+    if let Some((cx, cy)) = cursor_pos {
+        img.draw_cursor_reticle(cx, cy);
+    }
+    if let Some(cr) = crop {
+        img = img.crop(cr);
+    }
+    if downscale > 1.01 {
+        img = img.downscale(downscale);
+    }
+    let non_blank = img.non_blank_ratio();
+    let content_variance = img.content_variance_ratio();
+    let full_is_uniform = img.is_uniform_or_blank();
+    let path = Path::new(save_path);
+    img.save_png(path)?;
+    let image_base64 = if return_base64 {
+        use base64::Engine;
+        let bytes = img.encode_png()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    } else {
+        None
+    };
+    Ok((img, image_base64, non_blank, content_variance, full_is_uniform))
+}
+
+fn capture_unified_impl(hdesk: HDESK, spec: CaptureSpec) -> Result<CaptureResult> {
+    let raw_mode = spec.mode.trim().to_ascii_lowercase();
+    let has_win_filter = spec.hwnd.is_some()
+        || spec.title_contains.is_some()
+        || spec.class_name.is_some()
+        || spec.pid.is_some();
+
+    let resolve_win = || -> Result<WindowInfo> {
+        if has_win_filter {
+            find_matching_windows(
+                hdesk,
+                spec.hwnd,
+                spec.title_contains.as_deref(),
+                spec.class_name.as_deref(),
+                spec.pid,
+                true,
+            )
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no window matched filter on sandbox desktop"))
+        } else {
+            resolve_target_window(hdesk, None)
+        }
+    };
+
+    match raw_mode.as_str() {
+        "fullscreen" | "desktop" => {
+            let fit_windows = spec.fit_windows.unwrap_or(raw_mode == "desktop");
+            let wins: Vec<WindowInfo> = enum_windows_on_desk(hdesk, false)
+                .into_iter()
+                .filter(|w| {
+                    let hwnd = w.hwnd as usize as HWND;
+                    w.visible && w.rect.w > 0 && w.rect.h > 0 && unsafe { IsIconic(hwnd) == 0 }
+                })
+                .collect();
+
+            if fit_windows && wins.is_empty() {
+                bail!("no visible non-minimized window found on sandbox hidden desktop");
+            }
+
+            let (origin_x, origin_y, canvas_w, canvas_h) = if fit_windows {
+                let min_x = wins.iter().map(|w| w.rect.x).min().unwrap_or(0);
+                let min_y = wins.iter().map(|w| w.rect.y).min().unwrap_or(0);
+                let max_x = wins.iter().map(|w| w.rect.x + w.rect.w).max().unwrap_or(1);
+                let max_y = wins.iter().map(|w| w.rect.y + w.rect.h).max().unwrap_or(1);
+                (
+                    min_x,
+                    min_y,
+                    (max_x - min_x).max(1).min(4096) as u32,
+                    (max_y - min_y).max(1).min(2160) as u32,
+                )
+            } else {
+                let (sw, sh) = screen_metrics_dims();
+                let max_win_r = wins.iter().map(|w| w.rect.x + w.rect.w).max().unwrap_or(0);
+                let max_win_b = wins.iter().map(|w| w.rect.y + w.rect.h).max().unwrap_or(0);
+                (
+                    0,
+                    0,
+                    sw.max(max_win_r).max(1).min(4096) as u32,
+                    sh.max(max_win_b).max(1).min(2160) as u32,
+                )
+            };
+
+            let mut canvas = RgbaImage::new_filled(canvas_w, canvas_h, [24, 24, 28, 255]);
+            for w in wins.iter().rev() {
+                let hwnd = w.hwnd as usize as HWND;
+                let ww = w.rect.w.max(1) as u32;
+                let wh = w.rect.h.max(1) as u32;
+                if let Ok(((img, _), _)) = capture_hwnd_rgba(hwnd, &w.rect, ww, wh) {
+                    canvas.composite_signed(&img, w.rect.x - origin_x, w.rect.y - origin_y);
+                }
+            }
+
+            let orig_w = canvas.width;
+            let orig_h = canvas.height;
+            let top_hwnd = wins.first().map(|w| w.hwnd).unwrap_or(0);
+            let desktop_cursor = spec.cursor_pos.and_then(|(cx, cy)| {
+                let tw = wins.first()?;
+                Some((tw.rect.x - origin_x + cx, tw.rect.y - origin_y + cy))
+            });
+
+            let (img, image_base64, non_blank, content_variance, is_uniform) =
+                finalize_capture_image(
+                    canvas,
+                    &spec.save_path,
+                    spec.crop.as_ref(),
+                    spec.downscale,
+                    spec.draw_grid,
+                    spec.grid_normalized,
+                    desktop_cursor,
+                    spec.return_base64,
+                )?;
+
+            Ok(CaptureResult {
+                hwnd: top_hwnd,
+                title: format!("HiddenDesktop ({} windows)", wins.len()),
+                path: spec.save_path,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                width: img.width,
+                height: img.height,
+                method: "DesktopComposite(PrintWindow)".to_string(),
+                non_blank_ratio: non_blank,
+                content_variance_ratio: content_variance,
+                is_uniform,
+                client_content_variance_ratio: content_variance,
+                client_is_uniform: is_uniform,
+                scope: Some("desktop".to_string()),
+                capture_mode: Some("fullscreen".to_string()),
+                coord_space: Some(
+                    if spec.grid_normalized { "normalized_1000" } else { "pixel" }.to_string(),
+                ),
+                window_rect: Some(RectInfo {
+                    x: origin_x,
+                    y: origin_y,
+                    w: canvas_w as i32,
+                    h: canvas_h as i32,
+                }),
+                cursor_pos: desktop_cursor.map(|(x, y)| [x, y]),
+                windows: Some(wins),
+                image_base64,
+            })
+        }
+        "region" | "rect" => {
+            let region = spec
+                .region
+                .clone()
+                .or_else(|| spec.crop.as_ref().map(CaptureRegion::from_crop))
+                .ok_or_else(|| anyhow!("region capture requires 'region' or 'crop'"))?;
+            let rel_to = spec
+                .relative_to
+                .as_deref()
+                .unwrap_or(if has_win_filter { "window" } else { "screen" })
+                .to_ascii_lowercase();
+
+            if rel_to == "window" {
+                let win = resolve_win()?;
+                let w = win.rect.w.max(1) as u32;
+                let h = win.rect.h.max(1) as u32;
+                let hwnd = win.hwnd as usize as HWND;
+                let ((mut img, method), cbox) = capture_hwnd_rgba(hwnd, &win.rect, w, h)?;
+                let mut base_rect = win.rect.clone();
+                if spec.client_only {
+                    let cw = cbox.2.saturating_sub(cbox.0).max(1);
+                    let ch = cbox.3.saturating_sub(cbox.1).max(1);
+                    img = img.crop(&CropRect {
+                        x: cbox.0,
+                        y: cbox.1,
+                        w: cw,
+                        h: ch,
+                    });
+                    base_rect = RectInfo {
+                        x: win.rect.x + cbox.0 as i32,
+                        y: win.rect.y + cbox.1 as i32,
+                        w: cw as i32,
+                        h: ch as i32,
+                    };
+                }
+                let r = region.to_rect_xywh(img.width as i32, img.height as i32, &spec.coord_space)?;
+                let rx = r.x.max(0).min(img.width.saturating_sub(1) as i32) as u32;
+                let ry = r.y.max(0).min(img.height.saturating_sub(1) as i32) as u32;
+                let rw = (r.w as u32).max(1).min(img.width.saturating_sub(rx));
+                let rh = (r.h as u32).max(1).min(img.height.saturating_sub(ry));
+                let cropped = img.crop(&CropRect {
+                    x: rx,
+                    y: ry,
+                    w: rw,
+                    h: rh,
+                });
+                let orig_w = cropped.width;
+                let orig_h = cropped.height;
+                let local_cursor = spec
+                    .cursor_pos
+                    .map(|(cx, cy)| (cx - rx as i32, cy - ry as i32));
+                let (out_img, image_base64, non_blank, content_variance, is_uniform) =
+                    finalize_capture_image(
+                        cropped,
+                        &spec.save_path,
+                        None,
+                        spec.downscale,
+                        spec.draw_grid,
+                        spec.grid_normalized,
+                        local_cursor,
+                        spec.return_base64,
+                    )?;
+                return Ok(CaptureResult {
+                    hwnd: win.hwnd,
+                    title: win.title,
+                    path: spec.save_path,
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    width: out_img.width,
+                    height: out_img.height,
+                    method: format!("{method}+Region"),
+                    non_blank_ratio: non_blank,
+                    content_variance_ratio: content_variance,
+                    is_uniform,
+                    client_content_variance_ratio: content_variance,
+                    client_is_uniform: is_uniform,
+                    scope: Some("region".to_string()),
+                    capture_mode: Some("region".to_string()),
+                    coord_space: Some(spec.coord_space),
+                    window_rect: Some(RectInfo {
+                        x: base_rect.x + rx as i32,
+                        y: base_rect.y + ry as i32,
+                        w: rw as i32,
+                        h: rh as i32,
+                    }),
+                    cursor_pos: local_cursor.map(|(x, y)| [x, y]),
+                    windows: None,
+                    image_base64,
+                });
+            }
+
+            // Screen-relative region composited across intersecting hidden-desktop windows
+            let (sw, sh) = screen_metrics_dims();
+            let r = region.to_rect_xywh(sw, sh, &spec.coord_space)?;
+            let rx = r.x;
+            let ry = r.y;
+            let rw = r.w.max(1).min(4096) as u32;
+            let rh = r.h.max(1).min(2160) as u32;
+
+            let wins: Vec<WindowInfo> = enum_windows_on_desk(hdesk, false)
+                .into_iter()
+                .filter(|w| {
+                    let hwnd = w.hwnd as usize as HWND;
+                    w.visible
+                        && w.rect.w > 0
+                        && w.rect.h > 0
+                        && unsafe { IsIconic(hwnd) == 0 }
+                        && rects_intersect(&w.rect, rx, ry, rw as i32, rh as i32)
+                })
+                .collect();
+
+            let mut canvas = RgbaImage::new_filled(rw, rh, [24, 24, 28, 255]);
+            for w in wins.iter().rev() {
+                let hwnd = w.hwnd as usize as HWND;
+                let ww = w.rect.w.max(1) as u32;
+                let wh = w.rect.h.max(1) as u32;
+                if let Ok(((img, _), _)) = capture_hwnd_rgba(hwnd, &w.rect, ww, wh) {
+                    canvas.composite_signed(&img, w.rect.x - rx, w.rect.y - ry);
+                }
+            }
+
+            let orig_w = canvas.width;
+            let orig_h = canvas.height;
+            let top_hwnd = wins.first().map(|w| w.hwnd).unwrap_or(0);
+            let local_cursor = spec.cursor_pos.and_then(|(cx, cy)| {
+                let tw = wins.first()?;
+                Some((tw.rect.x - rx + cx, tw.rect.y - ry + cy))
+            });
+            let (out_img, image_base64, non_blank, content_variance, is_uniform) =
+                finalize_capture_image(
+                    canvas,
+                    &spec.save_path,
+                    None,
+                    spec.downscale,
+                    spec.draw_grid,
+                    spec.grid_normalized,
+                    local_cursor,
+                    spec.return_base64,
+                )?;
+            Ok(CaptureResult {
+                hwnd: top_hwnd,
+                title: format!("Region ({rw}x{rh} @ {rx},{ry})"),
+                path: spec.save_path,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                width: out_img.width,
+                height: out_img.height,
+                method: "RegionComposite(PrintWindow)".to_string(),
+                non_blank_ratio: non_blank,
+                content_variance_ratio: content_variance,
+                is_uniform,
+                client_content_variance_ratio: content_variance,
+                client_is_uniform: is_uniform,
+                scope: Some("region".to_string()),
+                capture_mode: Some("region".to_string()),
+                coord_space: Some(spec.coord_space),
+                window_rect: Some(RectInfo {
+                    x: rx,
+                    y: ry,
+                    w: rw as i32,
+                    h: rh as i32,
+                }),
+                cursor_pos: local_cursor.map(|(x, y)| [x, y]),
+                windows: Some(wins),
+                image_base64,
+            })
+        }
+        _ => {
+            // Window mode
+            let win = resolve_win()?;
+            let w = win.rect.w.max(1) as u32;
+            let h = win.rect.h.max(1) as u32;
+            let hwnd = win.hwnd as usize as HWND;
+            let ((mut img, method), cbox) = capture_hwnd_rgba(hwnd, &win.rect, w, h)?;
+            let client_content_variance =
+                img.content_variance_ratio_in_rect(cbox.0, cbox.1, cbox.2, cbox.3);
+            let client_is_uniform = img.is_uniform_or_blank_in_rect(cbox.0, cbox.1, cbox.2, cbox.3);
+
+            let mut out_rect = win.rect.clone();
+            let mut local_cursor = spec.cursor_pos;
+            if spec.client_only {
+                let cw = cbox.2.saturating_sub(cbox.0).max(1);
+                let ch = cbox.3.saturating_sub(cbox.1).max(1);
+                img = img.crop(&CropRect {
+                    x: cbox.0,
+                    y: cbox.1,
+                    w: cw,
+                    h: ch,
+                });
+                out_rect = RectInfo {
+                    x: win.rect.x + cbox.0 as i32,
+                    y: win.rect.y + cbox.1 as i32,
+                    w: cw as i32,
+                    h: ch as i32,
+                };
+                local_cursor = local_cursor.map(|(cx, cy)| (cx - cbox.0 as i32, cy - cbox.1 as i32));
+            } else if let Some(ref els) = spec.annotate_elements {
+                img.draw_som_tags(els);
+            }
+
+            let orig_w = img.width;
+            let orig_h = img.height;
+            let (out_img, image_base64, non_blank, content_variance, full_is_uniform) =
+                finalize_capture_image(
+                    img,
+                    &spec.save_path,
+                    spec.crop.as_ref(),
+                    spec.downscale,
+                    spec.draw_grid,
+                    spec.grid_normalized,
+                    local_cursor,
+                    spec.return_base64,
+                )?;
+            let is_uniform =
+                full_is_uniform || (spec.crop.is_none() && !spec.client_only && client_is_uniform);
+
+            Ok(CaptureResult {
+                hwnd: win.hwnd,
+                title: win.title,
+                path: spec.save_path,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                width: out_img.width,
+                height: out_img.height,
+                method: if spec.client_only {
+                    format!("{method}+ClientOnly")
+                } else {
+                    method.to_string()
+                },
+                non_blank_ratio: non_blank,
+                content_variance_ratio: content_variance,
+                is_uniform,
+                client_content_variance_ratio: client_content_variance,
+                client_is_uniform,
+                scope: Some("window".to_string()),
+                capture_mode: Some("window".to_string()),
+                coord_space: Some(
+                    if spec.grid_normalized { "normalized_1000" } else { "pixel" }.to_string(),
+                ),
+                window_rect: Some(out_rect),
+                cursor_pos: local_cursor.map(|(x, y)| [x, y]),
+                windows: None,
+                image_base64,
+            })
+        }
+    }
 }
 
 fn capture_impl(
@@ -1008,6 +1485,7 @@ fn capture_impl(
         client_content_variance_ratio: client_content_variance,
         client_is_uniform,
         scope: Some("window".to_string()),
+        capture_mode: Some("window".to_string()),
         coord_space: Some(if grid_normalized { "normalized_1000" } else { "pixel" }.to_string()),
         window_rect: Some(win.rect),
         cursor_pos: cursor_pos.map(|(x, y)| [x, y]),
@@ -1107,6 +1585,7 @@ fn capture_desktop_impl(
         client_content_variance_ratio: content_variance,
         client_is_uniform: is_uniform,
         scope: Some("desktop".to_string()),
+        capture_mode: Some("fullscreen".to_string()),
         coord_space: Some(if grid_normalized { "normalized_1000" } else { "pixel" }.to_string()),
         window_rect: Some(RectInfo {
             x: min_x,
@@ -1721,5 +2200,29 @@ mod tests {
         assert_eq!(map_coord_value(500, 1280, "normalized_1000"), 640);
         assert_eq!(map_coord_value(1200, 800, "normalized_1000"), 800);
         assert_eq!(map_coord_value(123, 800, "pixel"), 123);
+    }
+
+    #[test]
+    fn test_capture_region_conversion() {
+        let r1 = CaptureRegion {
+            x: Some(10),
+            y: Some(20),
+            w: Some(300),
+            h: Some(200),
+            ..Default::default()
+        };
+        let xywh = r1.to_rect_xywh(1920, 1080, "pixel").unwrap();
+        assert_eq!((xywh.x, xywh.y, xywh.w, xywh.h), (10, 20, 300, 200));
+
+        // Reversed corners normalized cleanly
+        let r2 = CaptureRegion {
+            x1: Some(500),
+            y1: Some(500),
+            x2: Some(100),
+            y2: Some(250),
+            ..Default::default()
+        };
+        let nr = r2.to_rect_xywh(1000, 800, "normalized_1000").unwrap();
+        assert_eq!((nr.x, nr.y, nr.w, nr.h), (100, 200, 400, 200));
     }
 }

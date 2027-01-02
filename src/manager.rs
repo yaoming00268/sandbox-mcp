@@ -3,13 +3,13 @@
 //! batch automation, and sandbox-scoped file operations.
 
 use crate::models::{
-    CachedTag, CaptureResult, ClipboardRequest, CreateSandboxRequest, CropRect, ExecResult,
-    JobStats, KeyboardRequest, MouseRequest, ParallelExecResult, ParallelTaskResult,
-    ParallelTaskSpec, PriorityLevel, SandboxDirs, SandboxMode, SandboxSummary, ScanUiResult,
-    WaitRequest, WindowInfo, WindowOpRequest,
+    CachedTag, CaptureRegion, CaptureRequest, CaptureResult, ClipboardRequest,
+    CreateSandboxRequest, CropRect, ExecResult, JobStats, KeyboardRequest, MouseRequest,
+    ParallelExecResult, ParallelTaskResult, ParallelTaskSpec, PriorityLevel, SandboxDirs,
+    SandboxMode, SandboxSummary, ScanUiResult, WaitRequest, WindowInfo, WindowOpRequest,
 };
 use crate::win32_audio::{AudioGuardStats, AudioMuteGuard};
-use crate::win32_desk::{HiddenDesktop, KeyboardEventSpec, MouseEventSpec, WindowOpSpec};
+use crate::win32_desk::{CaptureSpec, HiddenDesktop, KeyboardEventSpec, MouseEventSpec, WindowOpSpec};
 use crate::win32_job::SandboxJob;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -132,8 +132,28 @@ fn build_env_map(
         set(&mut map, "SANDBOX_MCP_PROJECT", proj.clone());
     }
     set(&mut map, "SANDBOX_MCP_ROOT", dirs.root.clone());
+    set(&mut map, "SANDBOX_MCP_BIN", dirs.bin.clone());
     set(&mut map, "SANDBOX_MCP_TMP", dirs.tmp.clone());
     set(&mut map, "SANDBOX_MCP_SHOTS", dirs.shots.clone());
+    if let Ok(exe_path) = std::env::current_exe() {
+        set(&mut map, "SANDBOX_MCP_EXE", exe_path.to_string_lossy().into_owned());
+    }
+    // Prepend `<root>/bin` to PATH so scripts inside the sandbox can call `sandbox-capture`.
+    let path_key = map
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("PATH"))
+        .cloned();
+    let old_path = path_key
+        .and_then(|k| map.get(&k).cloned())
+        .unwrap_or_default();
+    let new_path = if old_path.is_empty() {
+        dirs.bin.clone()
+    } else if old_path.to_ascii_lowercase().starts_with(&dirs.bin.to_ascii_lowercase()) {
+        old_path
+    } else {
+        format!("{};{old_path}", dirs.bin)
+    };
+    set(&mut map, "PATH", new_path);
     // Legacy compatibility env vars preserved
     set(&mut map, "CHIERI_SANDBOX_MODE", "1".into());
     set(&mut map, "CHIERI_SANDBOX_ROOT", dirs.root.clone());
@@ -823,6 +843,9 @@ impl SandboxManager {
             });
         let dirs = SandboxDirs::from_root(&root_dir);
         dirs.ensure_all().context("failed creating sandbox directories")?;
+        let shim_path = Path::new(&dirs.bin).join("sandbox-capture.cmd");
+        let shim_body = "@echo off\r\n\"%SANDBOX_MCP_EXE%\" capture %* --local\r\n";
+        let _ = std::fs::write(&shim_path, shim_body);
 
         let desktop = if req.mode == SandboxMode::Desktop {
             Some(HiddenDesktop::create(&format!("SandboxMcp_{short}"))?)
@@ -1385,6 +1408,67 @@ impl SandboxManager {
         )
     }
 
+    pub fn capture(&self, sandbox_id: &str, req: &CaptureRequest) -> Result<CaptureResult> {
+        let sb_arc = self.get_sb(sandbox_id)?;
+        let sb = sb_arc.lock();
+        let desk = sb.require_desktop()?;
+        let mode_l = req.mode.trim().to_ascii_lowercase();
+        let cursor_pos = if req.show_cursor { sb.last_cursor } else { None };
+        let save_path = match req.save_path.as_deref() {
+            Some(p) if !p.trim().is_empty() => sb
+                .resolve_safe_sandbox_path(p)?
+                .to_string_lossy()
+                .into_owned(),
+            _ => {
+                let tag = match mode_l.as_str() {
+                    "fullscreen" | "desktop" => "full",
+                    "region" | "rect" => "region",
+                    _ => "shot",
+                };
+                let fname = format!("{tag}_{}.png", Utc::now().format("%H%M%S_%3f"));
+                Path::new(&sb.dirs.shots)
+                    .join(fname)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        let target_hwnd = if mode_l == "window"
+            && req.title_contains.is_none()
+            && req.class_name.is_none()
+            && req.pid.is_none()
+        {
+            req.hwnd.or(sb.last_top_hwnd)
+        } else {
+            req.hwnd
+        };
+        let annotate_elements = if req.annotate && !req.client_only && mode_l == "window" {
+            let (_, els) = desk.scan_ui(target_hwnd, false)?;
+            Some(els)
+        } else {
+            None
+        };
+        desk.capture_unified(CaptureSpec {
+            mode: mode_l,
+            hwnd: target_hwnd,
+            title_contains: req.title_contains.clone(),
+            class_name: req.class_name.clone(),
+            pid: req.pid,
+            client_only: req.client_only,
+            fit_windows: req.fit_windows,
+            region: req.region.clone(),
+            relative_to: req.relative_to.clone(),
+            coord_space: req.coord_space.clone(),
+            crop: req.crop.clone(),
+            save_path,
+            downscale: req.downscale,
+            annotate_elements,
+            draw_grid: req.grid,
+            grid_normalized: req.grid_normalized,
+            cursor_pos,
+            return_base64: req.include_image,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn screenshot_ext(
         &self,
@@ -1399,40 +1483,28 @@ impl SandboxManager {
         show_cursor: bool,
         return_base64: bool,
     ) -> Result<CaptureResult> {
-        let sb_arc = self.get_sb(sandbox_id)?;
-        let sb = sb_arc.lock();
-        let desk = sb.require_desktop()?;
-        let cursor_pos = if show_cursor { sb.last_cursor } else { None };
-        let fname = format!("shot_{}.png", Utc::now().format("%H%M%S_%3f"));
-        let save_path = Path::new(&sb.dirs.shots).join(fname).to_string_lossy().into_owned();
-        if scope.eq_ignore_ascii_case("desktop") {
-            return desk.capture_desktop(
-                save_path,
-                downscale,
-                crop,
-                grid,
-                grid_normalized,
-                cursor_pos,
-                return_base64,
-            );
-        }
-        let target_hwnd = hwnd.or(sb.last_top_hwnd);
-        let annotate_els = if annotate {
-            let (_, els) = desk.scan_ui(target_hwnd, false)?;
-            Some(els)
+        let fit_windows = if scope.eq_ignore_ascii_case("desktop") {
+            Some(true)
+        } else if scope.eq_ignore_ascii_case("fullscreen") {
+            Some(false)
         } else {
             None
         };
-        desk.capture(
-            target_hwnd,
-            save_path,
-            downscale,
-            crop,
-            annotate_els,
-            grid,
-            grid_normalized,
-            cursor_pos,
-            return_base64,
+        self.capture(
+            sandbox_id,
+            &CaptureRequest {
+                mode: scope.to_string(),
+                hwnd,
+                fit_windows,
+                crop,
+                downscale,
+                annotate,
+                grid,
+                grid_normalized,
+                show_cursor,
+                include_image: return_base64,
+                ..Default::default()
+            },
         )
     }
 
@@ -1996,17 +2068,30 @@ impl SandboxManager {
         match observe.to_ascii_lowercase().as_str() {
             "screenshot" | "screen" => {
                 let hwnd = args.get("hwnd").and_then(|v| v.as_u64());
-                let shot = self.screenshot_ext(
+                let region: Option<CaptureRegion> = args
+                    .get("region")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let client_only = args.get("client_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mode = if region.is_some() && scope == "window" {
+                    "region".to_string()
+                } else {
+                    scope.to_string()
+                };
+                let shot = self.capture(
                     sandbox_id,
-                    hwnd,
-                    scope,
-                    downscale,
-                    None,
-                    false,
-                    grid,
-                    grid_norm,
-                    show_cursor,
-                    include_image,
+                    &CaptureRequest {
+                        mode,
+                        hwnd,
+                        client_only,
+                        region,
+                        coord_space: coord_space.to_string(),
+                        downscale,
+                        grid,
+                        grid_normalized: grid_norm,
+                        show_cursor,
+                        include_image,
+                        ..Default::default()
+                    },
                 )?;
                 out.as_object_mut()
                     .unwrap()
@@ -2141,15 +2226,45 @@ impl SandboxManager {
                     self.scan_ui(sandbox_id, hwnd, false, annotate, downscale, false)
                         .and_then(|r| Ok(serde_json::to_value(r)?))
                 }
-                "screenshot" => {
-                    let hwnd = step.get("hwnd").and_then(|v| v.as_u64());
-                    let annotate = step.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let scope = step.get("scope").and_then(|v| v.as_str()).unwrap_or("window");
-                    let grid = step.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let grid_norm = step.get("grid_normalized").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let show_cursor = step.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(false);
-                    self.screenshot_ext(sandbox_id, hwnd, scope, downscale, None, annotate, grid, grid_norm, show_cursor, false)
-                        .and_then(|r| Ok(serde_json::to_value(r)?))
+                "screenshot" | "screenshot_window" | "screenshot_fullscreen"
+                | "screenshot_region" => {
+                    let default_mode = match action.as_str() {
+                        "screenshot_fullscreen" => "fullscreen",
+                        "screenshot_region" => "region",
+                        _ => "window",
+                    };
+                    let mode = step
+                        .get("mode")
+                        .or_else(|| step.get("scope"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default_mode)
+                        .to_string();
+                    let region: Option<CaptureRegion> = step
+                        .get("region")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    self.capture(
+                        sandbox_id,
+                        &CaptureRequest {
+                            mode,
+                            hwnd: step.get("hwnd").and_then(|v| v.as_u64()),
+                            title_contains: step.get("title_contains").and_then(|v| v.as_str()).map(String::from),
+                            class_name: step.get("class_name").and_then(|v| v.as_str()).map(String::from),
+                            pid: step.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32),
+                            client_only: step.get("client_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                            fit_windows: step.get("fit_windows").and_then(|v| v.as_bool()),
+                            region,
+                            relative_to: step.get("relative_to").and_then(|v| v.as_str()).map(String::from),
+                            coord_space: step.get("coord_space").and_then(|v| v.as_str()).unwrap_or("pixel").to_string(),
+                            downscale,
+                            annotate: step.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false),
+                            grid: step.get("grid").and_then(|v| v.as_bool()).unwrap_or(false),
+                            grid_normalized: step.get("grid_normalized").and_then(|v| v.as_bool()).unwrap_or(false),
+                            show_cursor: step.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(false),
+                            include_image: false,
+                            ..Default::default()
+                        },
+                    )
+                    .and_then(|r| Ok(serde_json::to_value(r)?))
                 }
                 other => Err(anyhow!("unsupported batch action '{other}' at step {idx}")),
             };
@@ -2332,6 +2447,20 @@ mod tests {
         assert!(!env_off.contains_key("SANDBOX_MCP_MUTE_AUDIO"));
         assert!(!env_off.contains_key("SDL_AUDIODRIVER"));
         assert!(!env_off.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap().contains("--mute-audio"));
+    }
+
+    #[test]
+    fn test_builtin_capture_shim_and_env() {
+        let req = mk_req("cap_shim", Some("cap"), vec![]);
+        let mgr = SandboxManager::new();
+        let sb = mgr.create(req).unwrap();
+        let shim = Path::new(&sb.dirs.bin).join("sandbox-capture.cmd");
+        assert!(shim.is_file());
+        let env = build_env_map(&sb.sandbox_id, &sb.name, &mk_req("cap_shim", Some("cap"), vec![]), &sb.dirs);
+        assert_eq!(env.get("SANDBOX_MCP_BIN").map(String::as_str), Some(sb.dirs.bin.as_str()));
+        assert!(env.contains_key("SANDBOX_MCP_EXE"));
+        assert!(env.get("PATH").unwrap().starts_with(&sb.dirs.bin));
+        let _ = mgr.destroy(&sb.sandbox_id, true);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# `sandbox-mcp` CLI & Localhost Daemon Reference (v0.2.1)
+# `sandbox-mcp` CLI & Localhost Daemon Reference (v0.2.2)
 
 Stateful CLI subcommands automatically start and talk to a lightweight localhost TCP daemon (`127.0.0.1`, default port `17892`, fallback ephemeral) whose connection info and random bearer token live at `%LOCALAPPDATA%\Temp\sandbox_mcp\daemon.json`.
 
@@ -67,8 +67,15 @@ sandbox-mcp.exe window proj-beta/ui info
 sandbox-mcp.exe window proj-beta/ui read-text --hwnd 123456
 sandbox-mcp.exe window proj-beta/ui close
 
-# Capture & Set-of-Marks inspection
+# Capture & Set-of-Marks inspection (built-in window / fullscreen / region modes)
 sandbox-mcp.exe scan-ui proj-beta/ui --out som.png
+sandbox-mcp.exe capture window --sandbox proj-beta/ui --client-only --out win.png
+sandbox-mcp.exe capture fullscreen --sandbox proj-beta/ui --grid-norm --show-cursor --out full.png
+sandbox-mcp.exe capture region --sandbox proj-beta/ui --rect 100,80,640,480 --relative-to screen --out reg.png
+# Inside a sandbox (zero daemon, direct current-desktop capture via prepended PATH shim):
+sandbox-capture window --client-only --out "%SANDBOX_MCP_SHOTS%\win.png"
+sandbox-capture fullscreen --out "%SANDBOX_MCP_SHOTS%\full.png"
+sandbox-capture region --rect 100,80,640,480 --out "%SANDBOX_MCP_SHOTS%\reg.png"
 sandbox-mcp.exe screenshot proj-beta/ui --scope desktop --grid-norm --show-cursor --out desk.png
 sandbox-mcp.exe screenshot proj-beta/ui --crop 0,0,800,600 --downscale 1.5 --out crop.png
 

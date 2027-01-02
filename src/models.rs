@@ -88,6 +88,7 @@ fn default_cargo_jobs() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxDirs {
     pub root: String,
+    pub bin: String,
     pub tmp: String,
     pub config: String,
     pub models: String,
@@ -101,6 +102,7 @@ impl SandboxDirs {
     pub fn from_root(root: &PathBuf) -> Self {
         Self {
             root: root.to_string_lossy().into_owned(),
+            bin: root.join("bin").to_string_lossy().into_owned(),
             tmp: root.join("tmp").to_string_lossy().into_owned(),
             config: root.join("config").to_string_lossy().into_owned(),
             models: root.join("models").to_string_lossy().into_owned(),
@@ -114,6 +116,7 @@ impl SandboxDirs {
     pub fn ensure_all(&self) -> std::io::Result<()> {
         for p in [
             &self.root,
+            &self.bin,
             &self.tmp,
             &self.config,
             &self.models,
@@ -220,6 +223,8 @@ pub struct CaptureResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub coord_space: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_rect: Option<RectInfo>,
@@ -267,6 +272,159 @@ pub struct CropRect {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+}
+
+/// Rectangle specification for built-in region capture.
+/// Accepts either `{ x, y, w, h }` or `{ x1, y1, x2, y2 }`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CaptureRegion {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub w: Option<i32>,
+    #[serde(default)]
+    pub h: Option<i32>,
+    #[serde(default)]
+    pub x1: Option<i32>,
+    #[serde(default)]
+    pub y1: Option<i32>,
+    #[serde(default)]
+    pub x2: Option<i32>,
+    #[serde(default)]
+    pub y2: Option<i32>,
+}
+
+impl CaptureRegion {
+    pub fn from_crop(c: &CropRect) -> Self {
+        Self {
+            x: Some(c.x as i32),
+            y: Some(c.y as i32),
+            w: Some(c.w as i32),
+            h: Some(c.h as i32),
+            ..Default::default()
+        }
+    }
+
+    /// Resolve to pixel `(x, y, w, h)` using `extent_w`/`extent_h` when `coord_space == "normalized_1000"`.
+    pub fn to_rect_xywh(
+        &self,
+        extent_w: i32,
+        extent_h: i32,
+        coord_space: &str,
+    ) -> anyhow::Result<RectInfo> {
+        let is_norm = coord_space.eq_ignore_ascii_case("normalized_1000")
+            || coord_space.eq_ignore_ascii_case("norm1000");
+        let ew = extent_w.max(1) as i64;
+        let eh = extent_h.max(1) as i64;
+        let scale_x = |v: i32| -> i32 {
+            if is_norm {
+                ((v.clamp(0, 1000) as i64 * ew) / 1000) as i32
+            } else {
+                v
+            }
+        };
+        let scale_y = |v: i32| -> i32 {
+            if is_norm {
+                ((v.clamp(0, 1000) as i64 * eh) / 1000) as i32
+            } else {
+                v
+            }
+        };
+
+        if let (Some(rx1), Some(ry1), Some(rx2), Some(ry2)) = (self.x1, self.y1, self.x2, self.y2) {
+            let ax = scale_x(rx1);
+            let ay = scale_y(ry1);
+            let bx = scale_x(rx2);
+            let by = scale_y(ry2);
+            let x = ax.min(bx);
+            let y = ay.min(by);
+            let w = (ax - bx).abs().max(1);
+            let h = (ay - by).abs().max(1);
+            return Ok(RectInfo { x, y, w, h });
+        }
+
+        if let (Some(rx), Some(ry), Some(rw), Some(rh)) = (self.x, self.y, self.w, self.h) {
+            let x = scale_x(rx);
+            let y = scale_y(ry);
+            let w = scale_x(rw).max(1);
+            let h = scale_y(rh).max(1);
+            return Ok(RectInfo { x, y, w, h });
+        }
+
+        anyhow::bail!("region requires either (x, y, w, h) or (x1, y1, x2, y2)")
+    }
+}
+
+/// Unified built-in screenshot request (`window`, `fullscreen`/`desktop`, `region`/`rect`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRequest {
+    #[serde(default = "default_capture_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub client_only: bool,
+    #[serde(default)]
+    pub fit_windows: Option<bool>,
+    #[serde(default)]
+    pub region: Option<CaptureRegion>,
+    #[serde(default)]
+    pub relative_to: Option<String>,
+    #[serde(default = "default_coord_space")]
+    pub coord_space: String,
+    #[serde(default)]
+    pub crop: Option<CropRect>,
+    #[serde(default = "default_downscale")]
+    pub downscale: f32,
+    #[serde(default)]
+    pub annotate: bool,
+    #[serde(default)]
+    pub grid: bool,
+    #[serde(default)]
+    pub grid_normalized: bool,
+    #[serde(default)]
+    pub show_cursor: bool,
+    #[serde(default)]
+    pub include_image: bool,
+    #[serde(default)]
+    pub save_path: Option<String>,
+}
+
+fn default_capture_mode() -> String {
+    "window".to_string()
+}
+
+impl Default for CaptureRequest {
+    fn default() -> Self {
+        Self {
+            mode: default_capture_mode(),
+            hwnd: None,
+            title_contains: None,
+            class_name: None,
+            pid: None,
+            client_only: false,
+            fit_windows: None,
+            region: None,
+            relative_to: None,
+            coord_space: default_coord_space(),
+            crop: None,
+            downscale: default_downscale(),
+            annotate: false,
+            grid: false,
+            grid_normalized: false,
+            show_cursor: false,
+            include_image: false,
+            save_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

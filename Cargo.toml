@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "sandbox-mcp"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight Rust MCP server for Windows hidden-desktop & Job Object UI-isolated sandboxes with zero-interference mouse/keyboard automation and Set-of-Marks visual inspection."
 license = "MIT"

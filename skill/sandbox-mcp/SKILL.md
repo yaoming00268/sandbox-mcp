@@ -3,14 +3,14 @@ name: sandbox-mcp
 description: Lightweight Rust Windows hidden-desktop & Job Object UI-isolated multi-sandbox & Computer Use MCP server + CLI daemon (`sandbox-mcp` v0.2.0). Use whenever running parallel isolated builds/tests across projects, launching desktop GUIs, capturing composite hidden-desktop screenshots, or performing zero-interference mouse/keyboard/window/clipboard Computer Use without disturbing the user's cursor, focus, or clipboard.
 ---
 
-# `sandbox-mcp` Skill (v0.2.1)
+# `sandbox-mcp` Skill (v0.2.2)
 
 Rust workspace binaries (`zero console popup`, offline-built):
 - `G:\xiaogongjv\sandbox-mcp\target\release\sandbox-mcp.exe`
 - `G:\xiaogongjv\sandbox-mcp\target\release\sandbox_gl_mirror.dll` (optional OpenGL/WGL framebuffer mirror loaded in `software_render: true` mode)
 
 Repo: https://github.com/yaoming00268/sandbox-mcp
-Release asset: `sandbox-mcp-v0.2.1-win64.zip`
+Release asset: `sandbox-mcp-v0.2.2-win64.zip`
 MCP server name: `sandbox-mcp` (19 tools, registered in `~/.gemini/config/mcp_config.json`).
 
 **Zero-interference guarantee**: Uses Win32 Job Objects (`KILL_ON_JOB_CLOSE` + UI restrictions), private hidden desktops (`CreateDesktopW` + `SetThreadDesktop`), and a real-time **WASAPI per-PID audio mute guard** (mutes all sandbox audio on host speakers by default; skips System Sounds / PID 0; restores original mixer state cleanly on process exit/destroy). NEVER calls `SetCursorPos`, `SendInput`, `mouse_event`, `keybd_event`, `SetForegroundWindow`, `SwitchDesktop`, `BitBlt(GetDC)`, or `OpenClipboard`.
@@ -32,7 +32,7 @@ MCP server name: `sandbox-mcp` (19 tools, registered in `~/.gemini/config/mcp_co
 | | `sandbox_windows` | Enumerate top-level windows inside the sandbox hidden desktop |
 | | `sandbox_window` | Zero-interference window ops: `focus`/`move`/`resize`/`set_bounds`/`minimize`/`maximize`/`restore`/`close`/`info`/`find`/`read_text` |
 | | `sandbox_scan_ui` | Parse child controls into Set-of-Marks tags (`#1`, `#2`...) + optional annotated PNG |
-| | `sandbox_screenshot` | Capture `scope`: `window`\|`desktop` (composite z-ordered hidden desktop), client-area uniform detection, `GlMirror` fallback, optional `grid`/`grid_normalized`/`show_cursor`/`crop`/`downscale`/`include_image` |
+| | `sandbox_screenshot` | Built-in leak-free screenshot: `mode`=`window` (`client_only`) \| `fullscreen`/`desktop` (`fit_windows`) \| `region` (`xywh`/`x1y1x2y2`, `relative_to`: `screen`\|`window`, `coord_space`), plus `grid`/`grid_normalized`/`show_cursor`/`save_path`/`include_image` |
 | | `sandbox_mouse` | `click`/`double_click`/`triple_click`/`right_click`/`middle_click`/`move`/`hover`/`down`/`up`/`drag`/`scroll`/`hscroll` (`#tag`, `pixel`, or `normalized_1000`, `button`, `direction`, `clicks`, `dwell_ms`) |
 | | `sandbox_keyboard` | Full VK table + scan-code `lParam`: `type`/`key`/`key_down`/`key_up`/`hotkey` (`repeat`, `clear_first`, `char_delay_ms`) |
 | | `sandbox_wait` | Smart wait: `window`/`ui`/`visual_change`/`idle`/`exit` |
@@ -43,7 +43,8 @@ MCP server name: `sandbox-mcp` (19 tools, registered in `~/.gemini/config/mcp_co
 
 - Lookup accepts `sandbox_id` (`sb_xxxxxxxx`), `project/name`, or unique `name`.
 - Neutral env vars injected automatically (legacy `CHIERI_*` preserved):
-  - `SANDBOX_MCP_ID`, `SANDBOX_MCP_NAME`, `SANDBOX_MCP_PROJECT`, `SANDBOX_MCP_ROOT`, `SANDBOX_MCP_TMP`, `SANDBOX_MCP_SHOTS`.
+  - `SANDBOX_MCP_ID`, `SANDBOX_MCP_NAME`, `SANDBOX_MCP_PROJECT`, `SANDBOX_MCP_ROOT`, `SANDBOX_MCP_BIN`, `SANDBOX_MCP_EXE`, `SANDBOX_MCP_TMP`, `SANDBOX_MCP_SHOTS`.
+  - `<root>/bin/sandbox-capture.cmd` is prepended to sandbox `PATH` so in-sandbox scripts can call `sandbox-capture window|fullscreen|region --out ...` directly (never leaks host desktop pixels via `BitBlt`).
 
 ## Standard Workflows
 

@@ -39,6 +39,19 @@ pub fn print_help(topic: Option<&str>) {
   --file JSON               Path to JSON array of ParallelTaskSpec objects
   --task \"PROJECT::CMD\"     Quick task (repeatable); PROJECT optional via \"::\"");
         }
+        Some("capture") => {
+            println!("Usage: sandbox-mcp capture <window|fullscreen|region> [OPTIONS]
+  --local                   Capture directly on the current desktop (default inside sandbox)
+  --sandbox ID              Route capture through daemon for target sandbox ID
+  --hwnd H / --title S / --class S / --pid P
+  --client-only             Window mode: crop away titlebar & borders
+  --fit-windows             Fullscreen mode: tight bounding box around windows
+  --rect x,y,w,h            Region mode rectangle (also accepts --x/--y/--w/--h or --x1/--y1/--x2/--y2)
+  --relative-to screen|window
+  --coord pixel|normalized_1000
+  --downscale F / --grid / --grid-norm / --show-cursor
+  --out FILE                Output PNG path");
+        }
         Some("computer-use") => {
             println!("Usage: sandbox-mcp computer-use <ID> [--json JSON | --file JSON]
 Runs a unified observe-act-observe Computer Use call via sandbox_computer_use.");
@@ -67,7 +80,8 @@ Computer Use (Zero Host Interference):
   windows <ID> [--include-hidden]
   window <ID> <focus|move|resize|set-bounds|minimize|maximize|restore|close|info|find|read-text> [...]
   scan-ui <ID> [--hwnd H] [--include-static] [--no-annotate] [--downscale F] [--out FILE]
-  screenshot <ID> [--scope window|desktop] [--hwnd H] [--grid] [--grid-norm] [--show-cursor] [--out FILE]
+  capture <window|fullscreen|region> [--local | --sandbox ID] [--client-only] [--fit-windows] [--rect x,y,w,h] [--out FILE]
+  screenshot <ID> [--mode window|fullscreen|region] [--scope ...] [--hwnd H] [--client-only] [--region x,y,w,h] [--grid] [--grid-norm] [--show-cursor] [--out FILE]
   mouse <ID> <action> [...] (click, double_click, triple_click, right_click, middle_click, move, hover, down, up, drag, scroll, hscroll)
   keyboard <ID> <type|key|key_down|key_up|hotkey> [...]
   wait <ID> <window|ui|visual_change|idle|exit> [...]
@@ -427,8 +441,25 @@ pub fn dispatch(sub: &str, args: &[String]) -> Result<i32> {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--mode" if i + 1 < args.len() => { m.insert("mode".into(), json!(args[i + 1])); i += 2; }
                     "--scope" if i + 1 < args.len() => { m.insert("scope".into(), json!(args[i + 1])); i += 2; }
                     "--hwnd" if i + 1 < args.len() => { m.insert("hwnd".into(), json!(args[i + 1].parse::<u64>()?)); i += 2; }
+                    "--title" if i + 1 < args.len() => { m.insert("title_contains".into(), json!(args[i + 1])); i += 2; }
+                    "--class" if i + 1 < args.len() => { m.insert("class_name".into(), json!(args[i + 1])); i += 2; }
+                    "--pid" if i + 1 < args.len() => { m.insert("pid".into(), json!(args[i + 1].parse::<u32>()?)); i += 2; }
+                    "--client-only" => { m.insert("client_only".into(), json!(true)); i += 1; }
+                    "--fit-windows" => { m.insert("fit_windows".into(), json!(true)); i += 1; }
+                    "--region" | "--rect" if i + 1 < args.len() => {
+                        let c = parse_csv_i32(&args[i + 1])?;
+                        if c.len() != 4 { bail!("--region expects x,y,w,h"); }
+                        m.insert("region".into(), json!({"x": c[0], "y": c[1], "w": c[2], "h": c[3]}));
+                        if !m.contains_key("mode") {
+                            m.insert("mode".into(), json!("region"));
+                        }
+                        i += 2;
+                    }
+                    "--relative-to" if i + 1 < args.len() => { m.insert("relative_to".into(), json!(args[i + 1])); i += 2; }
+                    "--coord" if i + 1 < args.len() => { m.insert("coord_space".into(), json!(args[i + 1])); i += 2; }
                     "--downscale" if i + 1 < args.len() => { m.insert("downscale".into(), json!(args[i + 1].parse::<f64>()?)); i += 2; }
                     "--crop" if i + 1 < args.len() => {
                         let c = parse_csv_i32(&args[i + 1])?;
