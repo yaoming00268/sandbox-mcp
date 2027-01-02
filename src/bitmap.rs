@@ -12,6 +12,15 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
+    pub fn new_filled(width: u32, height: u32, rgba: [u8; 4]) -> Self {
+        let count = (width as usize).saturating_mul(height as usize);
+        let mut data = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            data.extend_from_slice(&rgba);
+        }
+        Self { width, height, data }
+    }
+
     pub fn clone_image(&self) -> Self {
         Self {
             width: self.width,
@@ -266,6 +275,170 @@ impl RgbaImage {
         }
     }
 
+    fn blend_pixel(&mut self, x: u32, y: u32, r: u8, g: u8, b: u8, alpha: f32) {
+        if x < self.width && y < self.height {
+            let off = ((y * self.width + x) as usize) * 4;
+            let a = alpha.clamp(0.0, 1.0);
+            let inv = 1.0 - a;
+            self.data[off] = (self.data[off] as f32 * inv + r as f32 * a).round().clamp(0.0, 255.0) as u8;
+            self.data[off + 1] = (self.data[off + 1] as f32 * inv + g as f32 * a).round().clamp(0.0, 255.0) as u8;
+            self.data[off + 2] = (self.data[off + 2] as f32 * inv + b as f32 * a).round().clamp(0.0, 255.0) as u8;
+            self.data[off + 3] = 255;
+        }
+    }
+
+    /// Draw a translucent coordinate grid with edge numeric labels so VLMs can estimate coordinates accurately.
+    pub fn draw_coord_grid(&mut self, normalized_1000: bool, step: u32) {
+        if self.width < 16 || self.height < 16 {
+            return;
+        }
+        let line_rgb = (0u8, 229u8, 255u8);
+        let bg_rgb = (15u8, 23u8, 42u8);
+        let alpha = 0.35f32;
+
+        if normalized_1000 {
+            for tick in (100..=900).step_by(100) {
+                let gx = ((self.width as u64 * tick as u64) / 1000) as u32;
+                let gy = ((self.height as u64 * tick as u64) / 1000) as u32;
+                if gx < self.width {
+                    for y in 0..self.height {
+                        self.blend_pixel(gx, y, line_rgb.0, line_rgb.1, line_rgb.2, alpha);
+                    }
+                    let label = tick.to_string();
+                    let lx = gx.saturating_sub(12).min(self.width.saturating_sub((label.len() as u32) * 4 + 4));
+                    self.fill_rect(lx, 2, (lx + (label.len() as u32) * 4 + 2).min(self.width - 1), 10.min(self.height - 1), bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                    self.draw_ascii_text(lx + 1, 3, &label, 1, 255, 255, 255);
+                }
+                if gy < self.height {
+                    for x in 0..self.width {
+                        self.blend_pixel(x, gy, line_rgb.0, line_rgb.1, line_rgb.2, alpha);
+                    }
+                    let label = tick.to_string();
+                    let ly = gy.saturating_sub(4).min(self.height.saturating_sub(9));
+                    self.fill_rect(2, ly, ((label.len() as u32) * 4 + 4).min(self.width - 1), (ly + 7).min(self.height - 1), bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                    self.draw_ascii_text(3, ly + 1, &label, 1, 255, 255, 255);
+                }
+            }
+        } else {
+            let s = if step == 0 { 100 } else { step.max(20) };
+            let mut gx = s;
+            while gx < self.width {
+                for y in 0..self.height {
+                    self.blend_pixel(gx, y, line_rgb.0, line_rgb.1, line_rgb.2, alpha);
+                }
+                let label = gx.to_string();
+                let lx = gx.saturating_add(2).min(self.width.saturating_sub((label.len() as u32) * 4 + 4));
+                self.fill_rect(lx, 2, (lx + (label.len() as u32) * 4 + 2).min(self.width - 1), 10.min(self.height - 1), bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                self.draw_ascii_text(lx + 1, 3, &label, 1, 255, 255, 255);
+                gx = gx.saturating_add(s);
+            }
+            let mut gy = s;
+            while gy < self.height {
+                for x in 0..self.width {
+                    self.blend_pixel(x, gy, line_rgb.0, line_rgb.1, line_rgb.2, alpha);
+                }
+                let label = gy.to_string();
+                let ly = gy.saturating_add(2).min(self.height.saturating_sub(9));
+                self.fill_rect(2, ly, ((label.len() as u32) * 4 + 4).min(self.width - 1), (ly + 7).min(self.height - 1), bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                self.draw_ascii_text(3, ly + 1, &label, 1, 255, 255, 255);
+                gy = gy.saturating_add(s);
+            }
+        }
+    }
+
+    /// Draw a high-contrast virtual cursor crosshair & ring at `(x, y)` clamped to bounds.
+    pub fn draw_cursor_reticle(&mut self, x: i32, y: i32) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let cx = x.clamp(0, self.width as i32 - 1);
+        let cy = y.clamp(0, self.height as i32 - 1);
+        let arm = 12i32;
+        let radius = 7i32;
+
+        // Dark outer crosshair for contrast on light backgrounds
+        for d in -arm..=arm {
+            if d.abs() <= 2 {
+                continue;
+            }
+            for off in -1..=1 {
+                let px = cx + d;
+                let py = cy + off;
+                if px >= 0 && py >= 0 && (px as u32) < self.width && (py as u32) < self.height {
+                    self.set_pixel(px as u32, py as u32, 0, 0, 0);
+                }
+                let px2 = cx + off;
+                let py2 = cy + d;
+                if px2 >= 0 && py2 >= 0 && (px2 as u32) < self.width && (py2 as u32) < self.height {
+                    self.set_pixel(px2 as u32, py2 as u32, 0, 0, 0);
+                }
+            }
+        }
+        // Bright red/amber inner crosshair
+        for d in -arm..=arm {
+            if d.abs() <= 2 {
+                continue;
+            }
+            let px = cx + d;
+            if px >= 0 && (px as u32) < self.width {
+                self.set_pixel(px as u32, cy as u32, 239, 68, 68);
+            }
+            let py = cy + d;
+            if py >= 0 && (py as u32) < self.height {
+                self.set_pixel(cx as u32, py as u32, 239, 68, 68);
+            }
+        }
+        // Ring around cursor center
+        for dy in -radius - 1..=radius + 1 {
+            for dx in -radius - 1..=radius + 1 {
+                let dist2 = dx * dx + dy * dy;
+                let px = cx + dx;
+                let py = cy + dy;
+                if px < 0 || py < 0 || (px as u32) >= self.width || (py as u32) >= self.height {
+                    continue;
+                }
+                if dist2 >= (radius - 1) * (radius - 1) && dist2 <= radius * radius {
+                    self.set_pixel(px as u32, py as u32, 250, 204, 21);
+                } else if dist2 > radius * radius && dist2 <= (radius + 1) * (radius + 1) {
+                    self.set_pixel(px as u32, py as u32, 0, 0, 0);
+                }
+            }
+        }
+        // Center dot
+        self.set_pixel(cx as u32, cy as u32, 255, 255, 255);
+    }
+
+    /// Fraction of sampled pixels that differ by Manhattan RGB distance > 24. Returns 1.0 if dimensions differ.
+    pub fn diff_ratio(&self, other: &RgbaImage) -> f32 {
+        if self.width != other.width || self.height != other.height {
+            return 1.0;
+        }
+        let total = (self.width as usize).saturating_mul(self.height as usize);
+        if total == 0 {
+            return 0.0;
+        }
+        let stride = (total / 20_000).max(1);
+        let mut changed = 0usize;
+        let mut sampled = 0usize;
+        let mut i = 0usize;
+        while i < total {
+            let off = i * 4;
+            let dr = (self.data[off] as i32 - other.data[off] as i32).abs();
+            let dg = (self.data[off + 1] as i32 - other.data[off + 1] as i32).abs();
+            let db = (self.data[off + 2] as i32 - other.data[off + 2] as i32).abs();
+            if dr + dg + db > 24 {
+                changed += 1;
+            }
+            sampled += 1;
+            i += stride;
+        }
+        if sampled == 0 {
+            0.0
+        } else {
+            changed as f32 / sampled as f32
+        }
+    }
+
     fn set_pixel(&mut self, x: u32, y: u32, r: u8, g: u8, b: u8) {
         if x < self.width && y < self.height {
             let off = ((y * self.width + x) as usize) * 4;
@@ -421,5 +594,25 @@ mod tests {
         base.composite_at(&gl, 1, 1);
         assert_eq!(&base.data[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[0, 0, 255, 255]);
         assert_eq!(&base.data[(2 * 4 + 1) * 4..(2 * 4 + 1) * 4 + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_new_filled_grid_reticle_and_diff() {
+        let a = RgbaImage::new_filled(100, 100, [20, 20, 20, 255]);
+        assert_eq!(a.data.len(), 100 * 100 * 4);
+        assert_eq!(&a.data[0..4], &[20, 20, 20, 255]);
+        assert_eq!(a.diff_ratio(&a), 0.0);
+
+        let mut b = a.clone_image();
+        b.draw_coord_grid(true, 100);
+        assert!(a.diff_ratio(&b) > 0.01);
+
+        let mut c = a.clone_image();
+        c.draw_cursor_reticle(50, 50);
+        assert!(a.diff_ratio(&c) > 0.001);
+        assert_eq!(&c.data[(50 * 100 + 50) * 4..(50 * 100 + 50) * 4 + 4], &[255, 255, 255, 255]);
+
+        let small = RgbaImage::new_filled(10, 10, [20, 20, 20, 255]);
+        assert_eq!(a.diff_ratio(&small), 1.0);
     }
 }

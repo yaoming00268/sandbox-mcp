@@ -54,6 +54,18 @@ const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
 const EM_SETSEL: u32 = 0x00B1;
 const WM_PRINT: u32 = 0x0317;
 const WM_PRINTCLIENT: u32 = 0x0318;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_CLOSE: u32 = 0x0010;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_MINIMIZE: usize = 0xF020;
+const SC_MAXIMIZE: usize = 0xF030;
+const SC_RESTORE: usize = 0xF120;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const HWND_TOP: HWND = std::ptr::null_mut();
 const PRF_ALL: isize = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020;
 const PRF_CLIENT_ALL: isize = 0x0004 | 0x0008 | 0x0010;
 
@@ -102,6 +114,11 @@ pub struct MouseEventSpec {
     pub rel_y: i32,
     pub to_rel_x: Option<i32>,
     pub to_rel_y: Option<i32>,
+    pub coord_space: String,
+    pub button: Option<String>,
+    pub direction: Option<String>,
+    pub clicks: Option<i32>,
+    pub dwell_ms: Option<u64>,
     pub steps: u32,
     pub delta: i32,
     pub button_mode: String,
@@ -117,7 +134,23 @@ pub struct KeyboardEventSpec {
     pub text: Option<String>,
     pub key: Option<String>,
     pub hotkey: Option<String>,
+    pub repeat: u32,
+    pub clear_first: bool,
+    pub char_delay_ms: u64,
     pub post_delay_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowOpSpec {
+    pub op: String,
+    pub hwnd: Option<u64>,
+    pub title_contains: Option<String>,
+    pub class_name: Option<String>,
+    pub pid: Option<u32>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub w: Option<i32>,
+    pub h: Option<i32>,
 }
 
 enum DeskCmd {
@@ -136,8 +169,29 @@ enum DeskCmd {
         downscale: f32,
         crop: Option<CropRect>,
         annotate_elements: Option<Vec<UiElement>>,
+        draw_grid: bool,
+        grid_normalized: bool,
+        cursor_pos: Option<(i32, i32)>,
         return_base64: bool,
         reply: Sender<Result<crate::models::CaptureResult>>,
+    },
+    CaptureDesktop {
+        save_path: String,
+        downscale: f32,
+        crop: Option<CropRect>,
+        draw_grid: bool,
+        grid_normalized: bool,
+        cursor_pos: Option<(i32, i32)>,
+        return_base64: bool,
+        reply: Sender<Result<crate::models::CaptureResult>>,
+    },
+    WindowOp {
+        spec: WindowOpSpec,
+        reply: Sender<Result<serde_json::Value>>,
+    },
+    CaptureRgba {
+        hwnd: Option<u64>,
+        reply: Sender<Result<RgbaImage>>,
     },
     Mouse {
         spec: MouseEventSpec,
@@ -216,6 +270,9 @@ impl HiddenDesktop {
         downscale: f32,
         crop: Option<CropRect>,
         annotate_elements: Option<Vec<UiElement>>,
+        draw_grid: bool,
+        grid_normalized: bool,
+        cursor_pos: Option<(i32, i32)>,
         return_base64: bool,
     ) -> Result<crate::models::CaptureResult> {
         let (rtx, rrx) = mpsc::channel();
@@ -226,9 +283,54 @@ impl HiddenDesktop {
                 downscale,
                 crop,
                 annotate_elements,
+                draw_grid,
+                grid_normalized,
+                cursor_pos,
                 return_base64,
                 reply: rtx,
             })
+            .map_err(|_| anyhow!("hidden desktop worker closed"))?;
+        rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
+    }
+
+    pub fn capture_desktop(
+        &self,
+        save_path: String,
+        downscale: f32,
+        crop: Option<CropRect>,
+        draw_grid: bool,
+        grid_normalized: bool,
+        cursor_pos: Option<(i32, i32)>,
+        return_base64: bool,
+    ) -> Result<crate::models::CaptureResult> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(DeskCmd::CaptureDesktop {
+                save_path,
+                downscale,
+                crop,
+                draw_grid,
+                grid_normalized,
+                cursor_pos,
+                return_base64,
+                reply: rtx,
+            })
+            .map_err(|_| anyhow!("hidden desktop worker closed"))?;
+        rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
+    }
+
+    pub fn window_op(&self, spec: WindowOpSpec) -> Result<serde_json::Value> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(DeskCmd::WindowOp { spec, reply: rtx })
+            .map_err(|_| anyhow!("hidden desktop worker closed"))?;
+        rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
+    }
+
+    pub fn capture_rgba(&self, hwnd: Option<u64>) -> Result<RgbaImage> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(DeskCmd::CaptureRgba { hwnd, reply: rtx })
             .map_err(|_| anyhow!("hidden desktop worker closed"))?;
         rrx.recv().map_err(|_| anyhow!("desktop reply dropped"))?
     }
@@ -308,6 +410,9 @@ fn desktop_worker_main(short_name: &str, init_tx: Sender<Result<()>>, rx: Receiv
                 downscale,
                 crop,
                 annotate_elements,
+                draw_grid,
+                grid_normalized,
+                cursor_pos,
                 return_base64,
                 reply,
             } => {
@@ -318,8 +423,44 @@ fn desktop_worker_main(short_name: &str, init_tx: Sender<Result<()>>, rx: Receiv
                     downscale,
                     crop,
                     annotate_elements.as_deref(),
+                    draw_grid,
+                    grid_normalized,
+                    cursor_pos,
                     return_base64,
                 ));
+            }
+            DeskCmd::CaptureDesktop {
+                save_path,
+                downscale,
+                crop,
+                draw_grid,
+                grid_normalized,
+                cursor_pos,
+                return_base64,
+                reply,
+            } => {
+                let _ = reply.send(capture_desktop_impl(
+                    hdesk,
+                    &save_path,
+                    downscale,
+                    crop,
+                    draw_grid,
+                    grid_normalized,
+                    cursor_pos,
+                    return_base64,
+                ));
+            }
+            DeskCmd::WindowOp { spec, reply } => {
+                let _ = reply.send(window_op_impl(hdesk, spec));
+            }
+            DeskCmd::CaptureRgba { hwnd, reply } => {
+                let res = resolve_target_window(hdesk, hwnd).and_then(|win| {
+                    let w = win.rect.w.max(1) as u32;
+                    let h = win.rect.h.max(1) as u32;
+                    let ((img, _), _) = capture_hwnd_rgba(win.hwnd as usize as HWND, &win.rect, w, h)?;
+                    Ok(img)
+                });
+                let _ = reply.send(res);
             }
             DeskCmd::Mouse { spec, reply } => {
                 let _ = reply.send(mouse_impl(spec));
@@ -786,6 +927,17 @@ extern "system" {
     fn PrintWindow(hwnd: HWND, hdc_blt: windows_sys::Win32::Graphics::Gdi::HDC, n_flags: u32) -> i32;
     fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> i32;
     fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> i32;
+    fn SetWindowPos(
+        hwnd: HWND,
+        hwnd_insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+    fn IsIconic(hwnd: HWND) -> i32;
 }
 
 fn capture_impl(
@@ -795,6 +947,9 @@ fn capture_impl(
     downscale: f32,
     crop: Option<CropRect>,
     annotate_elements: Option<&[UiElement]>,
+    draw_grid: bool,
+    grid_normalized: bool,
+    cursor_pos: Option<(i32, i32)>,
     return_base64: bool,
 ) -> Result<crate::models::CaptureResult> {
     let win = resolve_target_window(hdesk, hwnd_opt)?;
@@ -810,6 +965,12 @@ fn capture_impl(
 
     if let Some(els) = annotate_elements {
         img.draw_som_tags(els);
+    }
+    if draw_grid {
+        img.draw_coord_grid(grid_normalized, 100);
+    }
+    if let Some((cx, cy)) = cursor_pos {
+        img.draw_cursor_reticle(cx, cy);
     }
     if let Some(cr) = &crop {
         img = img.crop(cr);
@@ -846,8 +1007,274 @@ fn capture_impl(
         is_uniform,
         client_content_variance_ratio: client_content_variance,
         client_is_uniform,
+        scope: Some("window".to_string()),
+        coord_space: Some(if grid_normalized { "normalized_1000" } else { "pixel" }.to_string()),
+        window_rect: Some(win.rect),
+        cursor_pos: cursor_pos.map(|(x, y)| [x, y]),
+        windows: None,
         image_base64,
     })
+}
+
+fn capture_desktop_impl(
+    hdesk: HDESK,
+    save_path: &str,
+    downscale: f32,
+    crop: Option<CropRect>,
+    draw_grid: bool,
+    grid_normalized: bool,
+    cursor_pos: Option<(i32, i32)>,
+    return_base64: bool,
+) -> Result<crate::models::CaptureResult> {
+    let wins: Vec<WindowInfo> = enum_windows_on_desk(hdesk, false)
+        .into_iter()
+        .filter(|w| {
+            let hwnd = w.hwnd as usize as HWND;
+            w.visible && w.rect.w > 0 && w.rect.h > 0 && unsafe { IsIconic(hwnd) == 0 }
+        })
+        .collect();
+    if wins.is_empty() {
+        bail!("no visible non-minimized window found on sandbox hidden desktop");
+    }
+
+    let min_x = wins.iter().map(|w| w.rect.x).min().unwrap_or(0);
+    let min_y = wins.iter().map(|w| w.rect.y).min().unwrap_or(0);
+    let max_x = wins.iter().map(|w| w.rect.x + w.rect.w).max().unwrap_or(1);
+    let max_y = wins.iter().map(|w| w.rect.y + w.rect.h).max().unwrap_or(1);
+    let canvas_w = (max_x - min_x).max(1).min(4096) as u32;
+    let canvas_h = (max_y - min_y).max(1).min(2160) as u32;
+
+    let mut canvas = RgbaImage::new_filled(canvas_w, canvas_h, [24, 24, 28, 255]);
+    // EnumDesktopWindows returns top-to-bottom z-order; draw bottom-to-top.
+    for w in wins.iter().rev() {
+        let hwnd = w.hwnd as usize as HWND;
+        let ww = w.rect.w.max(1) as u32;
+        let wh = w.rect.h.max(1) as u32;
+        if let Ok(((img, _), _)) = capture_hwnd_rgba(hwnd, &w.rect, ww, wh) {
+            let dx = (w.rect.x - min_x).max(0) as u32;
+            let dy = (w.rect.y - min_y).max(0) as u32;
+            canvas.composite_at(&img, dx, dy);
+        }
+    }
+
+    let orig_w = canvas.width;
+    let orig_h = canvas.height;
+    let top_win = &wins[0];
+    let desktop_cursor = cursor_pos.map(|(cx, cy)| {
+        let ox = top_win.rect.x - min_x + cx;
+        let oy = top_win.rect.y - min_y + cy;
+        (ox, oy)
+    });
+
+    if draw_grid {
+        canvas.draw_coord_grid(grid_normalized, 100);
+    }
+    if let Some((cx, cy)) = desktop_cursor {
+        canvas.draw_cursor_reticle(cx, cy);
+    }
+    if let Some(cr) = &crop {
+        canvas = canvas.crop(cr);
+    }
+    if downscale > 1.01 {
+        canvas = canvas.downscale(downscale);
+    }
+
+    let non_blank = canvas.non_blank_ratio();
+    let content_variance = canvas.content_variance_ratio();
+    let is_uniform = canvas.is_uniform_or_blank();
+    let path = Path::new(save_path);
+    canvas.save_png(path)?;
+    let image_base64 = if return_base64 {
+        use base64::Engine;
+        let bytes = canvas.encode_png()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    } else {
+        None
+    };
+
+    Ok(crate::models::CaptureResult {
+        hwnd: top_win.hwnd,
+        title: format!("HiddenDesktop ({} windows)", wins.len()),
+        path: save_path.to_string(),
+        orig_width: orig_w,
+        orig_height: orig_h,
+        width: canvas.width,
+        height: canvas.height,
+        method: "DesktopComposite(PrintWindow)".to_string(),
+        non_blank_ratio: non_blank,
+        content_variance_ratio: content_variance,
+        is_uniform,
+        client_content_variance_ratio: content_variance,
+        client_is_uniform: is_uniform,
+        scope: Some("desktop".to_string()),
+        coord_space: Some(if grid_normalized { "normalized_1000" } else { "pixel" }.to_string()),
+        window_rect: Some(RectInfo {
+            x: min_x,
+            y: min_y,
+            w: canvas_w as i32,
+            h: canvas_h as i32,
+        }),
+        cursor_pos: desktop_cursor.map(|(x, y)| [x, y]),
+        windows: Some(wins),
+        image_base64,
+    })
+}
+
+fn find_matching_windows(
+    hdesk: HDESK,
+    hwnd_opt: Option<u64>,
+    title_contains: Option<&str>,
+    class_name: Option<&str>,
+    pid: Option<u32>,
+    include_hidden: bool,
+) -> Vec<WindowInfo> {
+    if let Some(h) = hwnd_opt {
+        let hwnd = h as usize as HWND;
+        if unsafe { IsWindow(hwnd) != 0 } {
+            return vec![build_window_info(hwnd)];
+        }
+        return Vec::new();
+    }
+    let title_l = title_contains.map(|s| s.to_ascii_lowercase());
+    let class_l = class_name.map(|s| s.to_ascii_lowercase());
+    enum_windows_on_desk(hdesk, include_hidden)
+        .into_iter()
+        .filter(|w| {
+            if let Some(p) = pid {
+                if w.pid != p {
+                    return false;
+                }
+            }
+            if let Some(ref tl) = title_l {
+                if !w.title.to_ascii_lowercase().contains(tl) {
+                    return false;
+                }
+            }
+            if let Some(ref cl) = class_l {
+                if !w.class_name.to_ascii_lowercase().contains(cl) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn window_op_impl(hdesk: HDESK, spec: WindowOpSpec) -> Result<serde_json::Value> {
+    let op = spec.op.trim().to_ascii_lowercase();
+    if op == "find" {
+        let matches = find_matching_windows(
+            hdesk,
+            spec.hwnd,
+            spec.title_contains.as_deref(),
+            spec.class_name.as_deref(),
+            spec.pid,
+            false,
+        );
+        return Ok(serde_json::json!({
+            "ok": true,
+            "op": "find",
+            "count": matches.len(),
+            "windows": matches
+        }));
+    }
+
+    let win = if spec.hwnd.is_some()
+        || spec.title_contains.is_some()
+        || spec.class_name.is_some()
+        || spec.pid.is_some()
+    {
+        find_matching_windows(
+            hdesk,
+            spec.hwnd,
+            spec.title_contains.as_deref(),
+            spec.class_name.as_deref(),
+            spec.pid,
+            true,
+        )
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no window matched criteria on sandbox hidden desktop"))?
+    } else {
+        resolve_target_window(hdesk, None)?
+    };
+    let hwnd = win.hwnd as usize as HWND;
+    if unsafe { IsWindow(hwnd) == 0 } {
+        bail!("HWND {} is no longer valid", win.hwnd);
+    }
+
+    unsafe {
+        match op.as_str() {
+            "focus" | "raise" => {
+                // Zero-interference focus: NEVER calls SetForegroundWindow!
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                PostMessageW(hwnd, WM_ACTIVATE, 1, 0);
+            }
+            "move" => {
+                let nx = spec.x.unwrap_or(win.rect.x);
+                let ny = spec.y.unwrap_or(win.rect.y);
+                SetWindowPos(hwnd, HWND_TOP, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            "resize" => {
+                let nw = spec.w.unwrap_or(win.rect.w).max(50);
+                let nh = spec.h.unwrap_or(win.rect.h).max(50);
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            "set_bounds" | "set-bounds" => {
+                let nx = spec.x.unwrap_or(win.rect.x);
+                let ny = spec.y.unwrap_or(win.rect.y);
+                let nw = spec.w.unwrap_or(win.rect.w).max(50);
+                let nh = spec.h.unwrap_or(win.rect.h).max(50);
+                SetWindowPos(hwnd, HWND_TOP, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            "minimize" => {
+                PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            }
+            "maximize" => {
+                PostMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+            }
+            "restore" => {
+                PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            }
+            "close" => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            "info" => {
+                let mut cr: RECT = zeroed();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let mut children: Vec<HWND> = Vec::new();
+                EnumChildWindows(hwnd, Some(enum_child_cb), &mut children as *mut _ as LPARAM);
+                let updated = build_window_info(hwnd);
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "op": "info",
+                    "window": updated,
+                    "minimized": IsIconic(hwnd) != 0,
+                    "client_rect": { "w": cr.right - cr.left, "h": cr.bottom - cr.top },
+                    "child_count": children.len(),
+                    "touches_user_focus": false
+                }));
+            }
+            "read_text" | "read-text" => {
+                let text = get_window_title(hwnd);
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "op": "read_text",
+                    "hwnd": win.hwnd,
+                    "text": text
+                }));
+            }
+            other => bail!("unsupported window op: {other}"),
+        }
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    Ok(serde_json::json!({
+        "ok": true,
+        "op": op,
+        "window": build_window_info(hwnd),
+        "touches_user_focus": false
+    }))
 }
 
 fn resolve_deepest_child_and_client_pt(top_hwnd: HWND, rel_x: i32, rel_y: i32) -> (HWND, i32, i32) {
@@ -886,32 +1313,60 @@ fn modifier_wparam(mods: &[String]) -> usize {
     w
 }
 
+fn map_coord_value(val: i32, extent: i32, coord_space: &str) -> i32 {
+    if coord_space.eq_ignore_ascii_case("normalized_1000") || coord_space.eq_ignore_ascii_case("norm1000") {
+        let clamped = val.clamp(0, 1000);
+        ((clamped as i64 * extent.max(1) as i64) / 1000) as i32
+    } else {
+        val
+    }
+}
+
 fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
     let top_hwnd = spec.top_hwnd as usize as HWND;
     if unsafe { IsWindow(top_hwnd) == 0 } {
         bail!("top HWND {} is no longer valid", spec.top_hwnd);
     }
 
+    let top_rect = get_window_rect_info(top_hwnd);
+    let eff_rel_x = if spec.target_hwnd.is_some() {
+        spec.rel_x
+    } else {
+        map_coord_value(spec.rel_x, top_rect.w, &spec.coord_space)
+    };
+    let eff_rel_y = if spec.target_hwnd.is_some() {
+        spec.rel_y
+    } else {
+        map_coord_value(spec.rel_y, top_rect.h, &spec.coord_space)
+    };
+    let eff_to_x = spec.to_rel_x.map(|v| map_coord_value(v, top_rect.w, &spec.coord_space));
+    let eff_to_y = spec.to_rel_y.map(|v| map_coord_value(v, top_rect.h, &spec.coord_space));
+
     let (target_hwnd, cx, cy) = if let Some(explicit_child) = spec.target_hwnd {
         let ch = explicit_child as usize as HWND;
         if unsafe { IsWindow(ch) != 0 } {
-            let top_rect = get_window_rect_info(top_hwnd);
             let mut pt = POINT {
-                x: top_rect.x + spec.rel_x,
-                y: top_rect.y + spec.rel_y,
+                x: top_rect.x + eff_rel_x,
+                y: top_rect.y + eff_rel_y,
             };
             unsafe { ScreenToClient(ch, &mut pt) };
             (ch, pt.x, pt.y)
         } else {
-            resolve_deepest_child_and_client_pt(top_hwnd, spec.rel_x, spec.rel_y)
+            resolve_deepest_child_and_client_pt(top_hwnd, eff_rel_x, eff_rel_y)
         }
     } else {
-        resolve_deepest_child_and_client_pt(top_hwnd, spec.rel_x, spec.rel_y)
+        resolve_deepest_child_and_client_pt(top_hwnd, eff_rel_x, eff_rel_y)
     };
 
     let lparam = make_lparam(cx, cy);
     let mod_w = modifier_wparam(&spec.modifiers);
     let act = spec.action.to_ascii_lowercase();
+    let btn = spec.button.as_deref().unwrap_or("left").to_ascii_lowercase();
+    let (btn_down_msg, btn_up_msg, btn_mk) = match btn.as_str() {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON as usize),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON as usize),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON as usize),
+    };
     let class_name = get_class_name(target_hwnd);
 
     unsafe {
@@ -919,24 +1374,32 @@ fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
             "move" => {
                 PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
             }
+            "hover" => {
+                PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
+                let dwell = spec.dwell_ms.unwrap_or(200).min(10_000);
+                if dwell > 0 {
+                    thread::sleep(Duration::from_millis(dwell));
+                }
+            }
             "down" => {
                 PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
-                PostMessageW(target_hwnd, WM_LBUTTONDOWN, mod_w | (MK_LBUTTON as usize), lparam);
+                PostMessageW(target_hwnd, btn_down_msg, mod_w | btn_mk, lparam);
             }
             "up" => {
-                PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
+                PostMessageW(target_hwnd, btn_up_msg, mod_w, lparam);
             }
             "click" => {
-                if spec.button_mode.eq_ignore_ascii_case("bm_click")
-                    || (spec.button_mode.eq_ignore_ascii_case("auto")
-                        && class_name.eq_ignore_ascii_case("Button"))
+                if btn == "left"
+                    && (spec.button_mode.eq_ignore_ascii_case("bm_click")
+                        || (spec.button_mode.eq_ignore_ascii_case("auto")
+                            && class_name.eq_ignore_ascii_case("Button")))
                 {
                     SendMessageW(target_hwnd, BM_CLICK, 0, 0);
                 } else {
                     PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
-                    PostMessageW(target_hwnd, WM_LBUTTONDOWN, mod_w | (MK_LBUTTON as usize), lparam);
+                    PostMessageW(target_hwnd, btn_down_msg, mod_w | btn_mk, lparam);
                     thread::sleep(Duration::from_millis(20));
-                    PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
+                    PostMessageW(target_hwnd, btn_up_msg, mod_w, lparam);
                 }
             }
             "double_click" | "dblclick" => {
@@ -945,6 +1408,17 @@ fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
                 PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
                 thread::sleep(Duration::from_millis(20));
                 PostMessageW(target_hwnd, WM_LBUTTONDBLCLK, mod_w | (MK_LBUTTON as usize), lparam);
+                PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
+            }
+            "triple_click" => {
+                PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
+                PostMessageW(target_hwnd, WM_LBUTTONDOWN, mod_w | (MK_LBUTTON as usize), lparam);
+                PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
+                thread::sleep(Duration::from_millis(20));
+                PostMessageW(target_hwnd, WM_LBUTTONDBLCLK, mod_w | (MK_LBUTTON as usize), lparam);
+                PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
+                thread::sleep(Duration::from_millis(20));
+                PostMessageW(target_hwnd, WM_LBUTTONDOWN, mod_w | (MK_LBUTTON as usize), lparam);
                 PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, lparam);
             }
             "right_click" => {
@@ -960,9 +1434,8 @@ fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
                 PostMessageW(target_hwnd, WM_MBUTTONUP, mod_w, lparam);
             }
             "drag" => {
-                let tx = spec.to_rel_x.ok_or_else(|| anyhow!("drag requires to_x/to_y or to_tag"))?;
-                let ty = spec.to_rel_y.ok_or_else(|| anyhow!("drag requires to_x/to_y or to_tag"))?;
-                let top_rect = get_window_rect_info(top_hwnd);
+                let tx = eff_to_x.ok_or_else(|| anyhow!("drag requires to_x/to_y or to_tag"))?;
+                let ty = eff_to_y.ok_or_else(|| anyhow!("drag requires to_x/to_y or to_tag"))?;
                 let mut end_pt = POINT {
                     x: top_rect.x + tx,
                     y: top_rect.y + ty,
@@ -970,30 +1443,32 @@ fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
                 ScreenToClient(target_hwnd, &mut end_pt);
                 let steps = spec.steps.max(1).min(60);
                 PostMessageW(target_hwnd, WM_MOUSEMOVE, mod_w, lparam);
-                PostMessageW(target_hwnd, WM_LBUTTONDOWN, mod_w | (MK_LBUTTON as usize), lparam);
+                PostMessageW(target_hwnd, btn_down_msg, mod_w | btn_mk, lparam);
                 for s in 1..=steps {
                     let ix = cx + ((end_pt.x - cx) * (s as i32)) / (steps as i32);
                     let iy = cy + ((end_pt.y - cy) * (s as i32)) / (steps as i32);
                     PostMessageW(
                         target_hwnd,
                         WM_MOUSEMOVE,
-                        mod_w | (MK_LBUTTON as usize),
+                        mod_w | btn_mk,
                         make_lparam(ix, iy),
                     );
                     thread::sleep(Duration::from_millis(12));
                 }
-                PostMessageW(target_hwnd, WM_LBUTTONUP, mod_w, make_lparam(end_pt.x, end_pt.y));
+                PostMessageW(target_hwnd, btn_up_msg, mod_w, make_lparam(end_pt.x, end_pt.y));
             }
-            "scroll" => {
-                let delta = if spec.delta == 0 { -120 } else { spec.delta };
-                let top_rect = get_window_rect_info(top_hwnd);
-                let scr_lparam = make_lparam(top_rect.x + spec.rel_x, top_rect.y + spec.rel_y);
-                PostMessageW(
-                    target_hwnd,
-                    WM_MOUSEWHEEL,
-                    make_wheel_wparam(delta, mod_w),
-                    scr_lparam,
-                );
+            "scroll" | "hscroll" => {
+                let dir = spec.direction.as_deref().unwrap_or(if act == "hscroll" { "right" } else { "down" }).to_ascii_lowercase();
+                let notches = spec.clicks.unwrap_or(1).max(1).min(20);
+                let (msg, delta) = match dir.as_str() {
+                    "up" => (WM_MOUSEWHEEL, if spec.clicks.is_some() { 120 * notches } else { spec.delta.abs().max(120) }),
+                    "down" => (WM_MOUSEWHEEL, if spec.clicks.is_some() { -120 * notches } else if spec.delta != 0 { spec.delta } else { -120 }),
+                    "left" => (WM_MOUSEHWHEEL, if spec.clicks.is_some() { -120 * notches } else if spec.delta < 0 { spec.delta } else { -120 }),
+                    "right" => (WM_MOUSEHWHEEL, if spec.clicks.is_some() { 120 * notches } else if spec.delta > 0 { spec.delta } else { 120 }),
+                    _ => (if act == "hscroll" { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, if spec.delta == 0 { -120 } else { spec.delta }),
+                };
+                let scr_lparam = make_lparam(top_rect.x + eff_rel_x, top_rect.y + eff_rel_y);
+                PostMessageW(target_hwnd, msg, make_wheel_wparam(delta, mod_w), scr_lparam);
             }
             other => bail!("unsupported mouse action: {other}"),
         }
@@ -1009,11 +1484,33 @@ fn mouse_impl(spec: MouseEventSpec) -> Result<serde_json::Value> {
         "top_hwnd": spec.top_hwnd,
         "target_hwnd": target_hwnd as usize as u64,
         "target_class": class_name,
+        "rel_x": eff_rel_x,
+        "rel_y": eff_rel_y,
         "client_x": cx,
         "client_y": cy,
-        "method": if spec.button_mode.eq_ignore_ascii_case("bm_click") { "BM_CLICK" } else { "PostMessageW" },
+        "coord_space": spec.coord_space,
+        "method": if btn == "left" && spec.button_mode.eq_ignore_ascii_case("bm_click") { "BM_CLICK" } else { "PostMessageW" },
         "touches_user_cursor": false
     }))
+}
+
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_PRIOR | VK_NEXT | VK_END | VK_HOME | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | 0x2D | VK_DELETE | 0x5B | 0x5C | 0x5D | 0xA3 | 0xA5
+    )
+}
+
+fn key_lparam(vk: u16, is_up: bool) -> LPARAM {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } & 0xFF;
+    let mut lp: u32 = 1 | (scan << 16);
+    if is_extended_vk(vk) {
+        lp |= 1 << 24;
+    }
+    if is_up {
+        lp |= (1 << 30) | (1 << 31);
+    }
+    lp as isize
 }
 
 fn vk_from_name(name: &str) -> Result<u16> {
@@ -1025,6 +1522,7 @@ fn vk_from_name(name: &str) -> Result<u16> {
         "space" => VK_SPACE,
         "backspace" | "bs" => VK_BACK,
         "delete" | "del" => VK_DELETE,
+        "insert" | "ins" => 0x2D,
         "up" => VK_UP,
         "down" => VK_DOWN,
         "left" => VK_LEFT,
@@ -1034,8 +1532,22 @@ fn vk_from_name(name: &str) -> Result<u16> {
         "pageup" | "pgup" => VK_PRIOR,
         "pagedown" | "pgdn" => VK_NEXT,
         "ctrl" | "control" => VK_CONTROL,
+        "lctrl" => 0xA2,
+        "rctrl" => 0xA3,
         "shift" => VK_SHIFT,
-        "alt" => VK_MENU,
+        "lshift" => 0xA0,
+        "rshift" => 0xA1,
+        "alt" | "menu" => VK_MENU,
+        "lalt" => 0xA4,
+        "ralt" => 0xA5,
+        "win" | "meta" | "super" | "lwin" => 0x5B,
+        "rwin" => 0x5C,
+        "apps" | "contextmenu" => 0x5D,
+        "capslock" | "caps" => 0x14,
+        "numlock" => 0x90,
+        "scrolllock" => 0x91,
+        "pause" | "break" => 0x13,
+        "printscreen" | "prtsc" | "snapshot" => 0x2C,
         "f1" => VK_F1,
         "f2" => VK_F2,
         "f3" => VK_F3,
@@ -1048,6 +1560,32 @@ fn vk_from_name(name: &str) -> Result<u16> {
         "f10" => VK_F10,
         "f11" => VK_F11,
         "f12" => VK_F12,
+        "numpad0" | "num0" => 0x60,
+        "numpad1" | "num1" => 0x61,
+        "numpad2" | "num2" => 0x62,
+        "numpad3" | "num3" => 0x63,
+        "numpad4" | "num4" => 0x64,
+        "numpad5" | "num5" => 0x65,
+        "numpad6" | "num6" => 0x66,
+        "numpad7" | "num7" => 0x67,
+        "numpad8" | "num8" => 0x68,
+        "numpad9" | "num9" => 0x69,
+        "multiply" | "numpad*" => 0x6A,
+        "add" | "numpad+" => 0x6B,
+        "subtract" | "numpad-" => 0x6D,
+        "decimal" | "numpad." => 0x6E,
+        "divide" | "numpad/" => 0x6F,
+        ";" | "semicolon" => 0xBA,
+        "=" | "equal" | "plus" => 0xBB,
+        "," | "comma" => 0xBC,
+        "-" | "minus" | "dash" => 0xBD,
+        "." | "period" => 0xBE,
+        "/" | "slash" => 0xBF,
+        "`" | "grave" | "backtick" | "tilde" => 0xC0,
+        "[" | "lbracket" => 0xDB,
+        "\\" | "backslash" => 0xDC,
+        "]" | "rbracket" => 0xDD,
+        "'" | "quote" | "apostrophe" => 0xDE,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {
@@ -1068,28 +1606,60 @@ fn keyboard_impl(spec: KeyboardEventSpec) -> Result<serde_json::Value> {
     }
 
     let act = spec.action.to_ascii_lowercase();
+    let class_name = get_class_name(hwnd);
     unsafe {
         match act.as_str() {
             "type" | "type_text" => {
+                if spec.clear_first {
+                    if class_name.eq_ignore_ascii_case("Edit") {
+                        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                    } else {
+                        PostMessageW(hwnd, WM_KEYDOWN, VK_CONTROL as usize, key_lparam(VK_CONTROL, false));
+                        PostMessageW(hwnd, WM_KEYDOWN, b'A' as usize, key_lparam(b'A' as u16, false));
+                        PostMessageW(hwnd, WM_KEYUP, b'A' as usize, key_lparam(b'A' as u16, true));
+                        PostMessageW(hwnd, WM_KEYUP, VK_CONTROL as usize, key_lparam(VK_CONTROL, true));
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_BACK as usize, key_lparam(VK_BACK, false));
+                    PostMessageW(hwnd, WM_KEYUP, VK_BACK as usize, key_lparam(VK_BACK, true));
+                    thread::sleep(Duration::from_millis(15));
+                }
                 let text = spec.text.unwrap_or_default();
+                let delay = spec.char_delay_ms.min(200);
                 for unit in text.encode_utf16() {
                     if unit == b'\n' as u16 {
-                        PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
-                        PostMessageW(hwnd, WM_CHAR, VK_RETURN as usize, 0);
-                        PostMessageW(hwnd, WM_KEYUP, VK_RETURN as usize, 0);
+                        PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, key_lparam(VK_RETURN, false));
+                        PostMessageW(hwnd, WM_CHAR, VK_RETURN as usize, 1);
+                        PostMessageW(hwnd, WM_KEYUP, VK_RETURN as usize, key_lparam(VK_RETURN, true));
                     } else if unit == b'\r' as u16 {
                         continue;
                     } else {
-                        PostMessageW(hwnd, WM_CHAR, unit as usize, 0);
+                        PostMessageW(hwnd, WM_CHAR, unit as usize, 1);
+                    }
+                    if delay > 0 {
+                        thread::sleep(Duration::from_millis(delay));
                     }
                 }
             }
             "key" | "press_key" => {
                 let key = spec.key.ok_or_else(|| anyhow!("missing 'key'"))?;
                 let vk = vk_from_name(&key)?;
-                PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 0);
-                thread::sleep(Duration::from_millis(15));
-                PostMessageW(hwnd, WM_KEYUP, vk as usize, 0);
+                let repeat = spec.repeat.clamp(1, 200);
+                for _ in 0..repeat {
+                    PostMessageW(hwnd, WM_KEYDOWN, vk as usize, key_lparam(vk, false));
+                    thread::sleep(Duration::from_millis(15));
+                    PostMessageW(hwnd, WM_KEYUP, vk as usize, key_lparam(vk, true));
+                }
+            }
+            "key_down" | "key-down" => {
+                let key = spec.key.ok_or_else(|| anyhow!("missing 'key'"))?;
+                let vk = vk_from_name(&key)?;
+                PostMessageW(hwnd, WM_KEYDOWN, vk as usize, key_lparam(vk, false));
+            }
+            "key_up" | "key-up" => {
+                let key = spec.key.ok_or_else(|| anyhow!("missing 'key'"))?;
+                let vk = vk_from_name(&key)?;
+                PostMessageW(hwnd, WM_KEYUP, vk as usize, key_lparam(vk, true));
             }
             "hotkey" => {
                 let hk = spec.hotkey.ok_or_else(|| anyhow!("missing 'hotkey'"))?;
@@ -1097,8 +1667,6 @@ fn keyboard_impl(spec: KeyboardEventSpec) -> Result<serde_json::Value> {
                 if parts.is_empty() {
                     bail!("empty hotkey");
                 }
-                let class_name = get_class_name(hwnd);
-                // Convenience: Ctrl+A on classic Win32 Edit control works reliably via EM_SETSEL
                 if parts.len() == 2
                     && matches!(parts[0].to_ascii_lowercase().as_str(), "ctrl" | "control")
                     && parts[1].eq_ignore_ascii_case("a")
@@ -1111,11 +1679,11 @@ fn keyboard_impl(spec: KeyboardEventSpec) -> Result<serde_json::Value> {
                         vks.push(vk_from_name(p)?);
                     }
                     for &vk in &vks {
-                        PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 0);
+                        PostMessageW(hwnd, WM_KEYDOWN, vk as usize, key_lparam(vk, false));
                     }
                     thread::sleep(Duration::from_millis(15));
                     for &vk in vks.iter().rev() {
-                        PostMessageW(hwnd, WM_KEYUP, vk as usize, 0);
+                        PostMessageW(hwnd, WM_KEYUP, vk as usize, key_lparam(vk, true));
                     }
                 }
             }
@@ -1134,4 +1702,24 @@ fn keyboard_impl(spec: KeyboardEventSpec) -> Result<serde_json::Value> {
         "method": "PostMessageW",
         "touches_user_keyboard": false
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vk_and_normalized_coords() {
+        assert_eq!(vk_from_name("enter").unwrap(), VK_RETURN);
+        assert_eq!(vk_from_name("insert").unwrap(), 0x2D);
+        assert_eq!(vk_from_name("win").unwrap(), 0x5B);
+        assert_eq!(vk_from_name("numpad5").unwrap(), 0x65);
+        assert_eq!(vk_from_name("-").unwrap(), 0xBD);
+        assert_eq!(vk_from_name("slash").unwrap(), 0xBF);
+        assert!(is_extended_vk(VK_LEFT));
+        assert!(is_extended_vk(0x5B));
+        assert_eq!(map_coord_value(500, 1280, "normalized_1000"), 640);
+        assert_eq!(map_coord_value(1200, 800, "normalized_1000"), 800);
+        assert_eq!(map_coord_value(123, 800, "pixel"), 123);
+    }
 }

@@ -1,6 +1,9 @@
-//! `sandbox-mcp` CLI & MCP stdio server entry point.
+#![recursion_limit = "256"]
+//! `sandbox-mcp` CLI & MCP stdio server entry point (v0.2.0).
 
 mod bitmap;
+mod cli;
+mod daemon;
 mod manager;
 mod mcp;
 mod models;
@@ -16,6 +19,7 @@ use std::collections::HashMap;
 fn run_oneshot_exec(args: &[String]) -> Result<i32> {
     let mut mode = SandboxMode::Offscreen;
     let mut cwd: Option<String> = None;
+    let mut project: Option<String> = None;
     let mut use_win_fonts = true;
     let mut dpi_scale: Option<f64> = None;
     let mut software_render = false;
@@ -39,6 +43,10 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
             }
             "--cwd" if i + 1 < args.len() => {
                 cwd = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--project" if i + 1 < args.len() => {
+                project = Some(args[i + 1].clone());
                 i += 2;
             }
             "--no-win-fonts" => {
@@ -68,13 +76,16 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
         .map(|s| args[s..].to_vec())
         .unwrap_or_default();
     if cmd.is_empty() {
-        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] [--software-render] -- <command...>");
+        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--project P] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] [--software-render] -- <command...>");
         return Ok(2);
     }
 
     let mgr = SandboxManager::new();
     let sb = mgr.create(CreateSandboxRequest {
         name: Some("oneshot".into()),
+        project,
+        tags: vec!["oneshot".into()],
+        reuse_if_exists: false,
         cwd: cwd.clone(),
         root_dir: None,
         mode,
@@ -105,7 +116,18 @@ fn main() -> Result<()> {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("mcp");
 
     match sub {
-        "mcp" | "" => mcp::run_stdio_server(),
+        "mcp" | "" => {
+            let connect_daemon = args[2..].iter().any(|a| a == "--connect-daemon");
+            mcp::run_stdio_server(connect_daemon)
+        }
+        "-V" | "--version" => {
+            println!("sandbox-mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            cli::print_help(args.get(2).map(|s| s.as_str()));
+            Ok(())
+        }
         "selftest" => {
             let report = selftest::run_selftest()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -126,13 +148,16 @@ fn main() -> Result<()> {
             std::process::exit(code);
         }
         "status" => {
-            let mgr = SandboxManager::new();
-            println!("{}", serde_json::to_string_pretty(&mgr.status())?);
+            let val = daemon::daemon_status()?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(())
         }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Available: mcp, selftest, run, status");
-            std::process::exit(2);
+            let code = cli::dispatch(other, &args[2..])?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
     }
 }

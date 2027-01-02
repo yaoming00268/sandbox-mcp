@@ -35,6 +35,12 @@ pub struct CreateSandboxRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reuse_if_exists: bool,
+    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub root_dir: Option<String>,
@@ -122,6 +128,10 @@ impl SandboxDirs {
 pub struct SandboxSummary {
     pub sandbox_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub mode: SandboxMode,
     pub desktop_name: Option<String>,
     pub ui_limits: bool,
@@ -133,7 +143,10 @@ pub struct SandboxSummary {
     pub cwd: Option<String>,
     pub dirs: SandboxDirs,
     pub created_at: String,
+    pub last_used_at: String,
     pub active_pids: usize,
+    pub window_count: usize,
+    pub peak_memory_mb: f64,
     pub cached_tags: usize,
 }
 
@@ -200,6 +213,16 @@ pub struct CaptureResult {
     pub client_content_variance_ratio: f32,
     pub client_is_uniform: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coord_space: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_rect: Option<RectInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_pos: Option<[i32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<WindowInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_base64: Option<String>,
 }
 
@@ -259,17 +282,35 @@ pub struct MouseRequest {
     pub to_x: Option<i32>,
     #[serde(default)]
     pub to_y: Option<i32>,
+    #[serde(default = "default_coord_space")]
+    pub coord_space: String,
+    #[serde(default)]
+    pub button: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub clicks: Option<i32>,
+    #[serde(default)]
+    pub dwell_ms: Option<u64>,
     #[serde(default = "default_drag_steps")]
     pub steps: u32,
     #[serde(default)]
     pub delta: Option<i32>,
-    /// "post" (default async PostMessageW) or "bm_click" (direct BM_CLICK for Win32 buttons).
+    /// "post" (default async PostMessageW), "auto", or "bm_click" (direct BM_CLICK for Win32 buttons).
     #[serde(default = "default_button_mode")]
     pub button_mode: String,
     #[serde(default)]
     pub modifiers: Vec<String>,
     #[serde(default = "default_post_delay")]
     pub post_delay_ms: u64,
+}
+
+fn default_coord_space() -> String {
+    "pixel".to_string()
+}
+
+fn default_one_u32() -> u32 {
+    1
 }
 
 fn default_drag_steps() -> u32 {
@@ -298,6 +339,155 @@ pub struct KeyboardRequest {
     pub key: Option<String>,
     #[serde(default)]
     pub hotkey: Option<String>,
+    #[serde(default = "default_one_u32")]
+    pub repeat: u32,
+    #[serde(default)]
+    pub clear_first: bool,
+    #[serde(default)]
+    pub char_delay_ms: u64,
     #[serde(default = "default_post_delay")]
     pub post_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowOpRequest {
+    pub sandbox_id: String,
+    pub op: String,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub w: Option<i32>,
+    #[serde(default)]
+    pub h: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitRequest {
+    pub sandbox_id: String,
+    pub condition: String,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub text_contains: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub gone: bool,
+    #[serde(default = "default_wait_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_visual_threshold")]
+    pub threshold: f32,
+    #[serde(default = "default_stable_checks")]
+    pub stable_checks: u32,
+    #[serde(default)]
+    pub include_image: bool,
+    #[serde(default = "default_downscale")]
+    pub downscale: f32,
+}
+
+fn default_wait_timeout() -> u64 {
+    10_000
+}
+
+fn default_poll_interval() -> u64 {
+    150
+}
+
+fn default_visual_threshold() -> f32 {
+    0.01
+}
+
+fn default_stable_checks() -> u32 {
+    3
+}
+
+fn default_downscale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardRequest {
+    pub sandbox_id: String,
+    pub op: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub hwnd: Option<u64>,
+    #[serde(default)]
+    pub tag: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelTaskSpec {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub sandbox_id: Option<String>,
+    #[serde(default)]
+    pub create: Option<CreateSandboxRequest>,
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default = "default_parallel_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub destroy_after: Option<bool>,
+}
+
+fn default_parallel_timeout() -> u64 {
+    120_000
+}
+
+fn default_max_output_bytes() -> usize {
+    65_536
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelTaskResult {
+    pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelExecResult {
+    pub ok: bool,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub duration_ms: u64,
+    pub results: Vec<ParallelTaskResult>,
 }

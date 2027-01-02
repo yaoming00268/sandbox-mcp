@@ -209,6 +209,9 @@ pub fn run_selftest() -> Result<serde_json::Value> {
     let mgr = SandboxManager::new();
     let summary = mgr.create(CreateSandboxRequest {
         name: Some("selftest".into()),
+        project: Some("selftest".into()),
+        tags: vec!["selftest".into()],
+        reuse_if_exists: false,
         cwd: None,
         root_dir: None,
         mode: SandboxMode::Desktop,
@@ -232,7 +235,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let launch_res = mgr.launch(
         &sb_id,
-        &[exe, "selftest-gui".into(), state_file.clone()],
+        &[exe.clone(), "selftest-gui".into(), state_file.clone()],
         None,
         5000,
         None,
@@ -243,6 +246,24 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         let _ = mgr.destroy(&sb_id, true);
         return Err(anyhow!("selftest GUI window did not appear on hidden desktop"));
     }
+
+    let wait_win = mgr.wait_for(&crate::models::WaitRequest {
+        sandbox_id: sb_id.clone(),
+        condition: "window".into(),
+        hwnd: None,
+        title_contains: Some("SandboxMcp".into()),
+        class_name: None,
+        text_contains: None,
+        role: None,
+        pid: Some(launched_pid),
+        gone: false,
+        timeout_ms: 3000,
+        poll_interval_ms: 80,
+        threshold: 0.01,
+        stable_checks: 2,
+        include_image: false,
+        downscale: 1.0,
+    })?;
 
     let scan = mgr.scan_ui(&sb_id, None, true, true, 1.0, false)?;
     let btn_tag = scan
@@ -258,7 +279,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         .map(|e| e.tag)
         .ok_or_else(|| anyhow!("no input tag found in selftest scan"))?;
 
-    // Test both raw PostMessageW click and typing Unicode text
+    // Test both raw PostMessageW click and BM_CLICK
     let _ = mgr.mouse(&MouseRequest {
         sandbox_id: sb_id.clone(),
         action: "click".into(),
@@ -269,6 +290,11 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         to_tag: None,
         to_x: None,
         to_y: None,
+        coord_space: "pixel".into(),
+        button: None,
+        direction: None,
+        clicks: None,
+        dwell_ms: None,
         steps: 1,
         delta: None,
         button_mode: "post".into(),
@@ -285,23 +311,60 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         to_tag: None,
         to_x: None,
         to_y: None,
+        coord_space: "pixel".into(),
+        button: None,
+        direction: None,
+        clicks: None,
+        dwell_ms: None,
         steps: 1,
         delta: None,
         button_mode: "bm_click".into(),
         modifiers: vec![],
         post_delay_ms: 80,
     })?;
+
+    // Test isolated virtual clipboard set -> paste into input control
     let test_text = "沙箱测试OK_123";
-    let _ = mgr.keyboard(&KeyboardRequest {
+    let _ = mgr.clipboard_op(&crate::models::ClipboardRequest {
         sandbox_id: sb_id.clone(),
-        action: "type".into(),
+        op: "set".into(),
+        text: Some(test_text.into()),
+        hwnd: None,
+        tag: None,
+    })?;
+    let _ = mgr.clipboard_op(&crate::models::ClipboardRequest {
+        sandbox_id: sb_id.clone(),
+        op: "paste".into(),
+        text: None,
         hwnd: Some(scan.hwnd),
         tag: Some(edit_tag),
-        text: Some(test_text.into()),
-        key: None,
-        hotkey: None,
-        post_delay_ms: 100,
     })?;
+
+    // Test zero-interference window resize + info + composite desktop screenshot with grid & cursor
+    let win_resize = mgr.window_op(&crate::models::WindowOpRequest {
+        sandbox_id: sb_id.clone(),
+        op: "resize".into(),
+        hwnd: Some(scan.hwnd),
+        title_contains: None,
+        class_name: None,
+        pid: None,
+        x: None,
+        y: None,
+        w: Some(460),
+        h: Some(260),
+    })?;
+    let desktop_shot = mgr.screenshot_ext(
+        &sb_id,
+        None,
+        "desktop",
+        1.0,
+        None,
+        false,
+        true,
+        true,
+        true,
+        false,
+    )?;
 
     let after_shot = mgr.screenshot(&sb_id, Some(scan.hwnd), 1.0, None, false, false)?;
     let state_raw = std::fs::read_to_string(&state_file).unwrap_or_default();
@@ -309,26 +372,103 @@ pub fn run_selftest() -> Result<serde_json::Value> {
     let clicks = state_json["clicks"].as_u64().unwrap_or(0);
     let typed = state_json["text"].as_str().unwrap_or("").to_string();
 
+    let destroy_res = mgr.destroy(&sb_id, false)?;
+
+    // Multi-sandbox parallel isolation test (2 distinct projects concurrently)
+    let par_tasks = vec![
+        crate::models::ParallelTaskSpec {
+            task_id: Some("par_alpha".into()),
+            sandbox_id: None,
+            create: Some(CreateSandboxRequest {
+                name: Some("worker".into()),
+                project: Some("proj_alpha".into()),
+                tags: vec!["parallel_selftest".into()],
+                reuse_if_exists: false,
+                cwd: None,
+                root_dir: None,
+                mode: SandboxMode::Offscreen,
+                ui_limits: true,
+                memory_limit_mb: Some(256),
+                process_limit: Some(8),
+                priority: crate::models::PriorityLevel::BelowNormal,
+                use_win_fonts: true,
+                dpi_scale: None,
+                isolate_appdata: false,
+                software_render: false,
+                cargo_jobs: 2,
+                env: Default::default(),
+            }),
+            cmd: vec!["cmd".into(), "/c".into(), "echo alpha:%SANDBOX_MCP_PROJECT%".into()],
+            cwd: None,
+            timeout_ms: 15_000,
+            max_output_bytes: 4096,
+            env: Default::default(),
+            destroy_after: Some(true),
+        },
+        crate::models::ParallelTaskSpec {
+            task_id: Some("par_beta".into()),
+            sandbox_id: None,
+            create: Some(CreateSandboxRequest {
+                name: Some("worker".into()),
+                project: Some("proj_beta".into()),
+                tags: vec!["parallel_selftest".into()],
+                reuse_if_exists: false,
+                cwd: None,
+                root_dir: None,
+                mode: SandboxMode::Offscreen,
+                ui_limits: true,
+                memory_limit_mb: Some(256),
+                process_limit: Some(8),
+                priority: crate::models::PriorityLevel::BelowNormal,
+                use_win_fonts: true,
+                dpi_scale: None,
+                isolate_appdata: false,
+                software_render: false,
+                cargo_jobs: 2,
+                env: Default::default(),
+            }),
+            cmd: vec!["cmd".into(), "/c".into(), "echo beta:%SANDBOX_MCP_PROJECT%".into()],
+            cwd: None,
+            timeout_ms: 15_000,
+            max_output_bytes: 4096,
+            env: Default::default(),
+            destroy_after: Some(true),
+        },
+    ];
+    let par_res = mgr.parallel_exec(par_tasks, 2, false)?;
+    let parallel_passed = par_res.ok
+        && par_res.results.iter().any(|r| r.stdout.contains("alpha:proj_alpha"))
+        && par_res.results.iter().any(|r| r.stdout.contains("beta:proj_beta"))
+        && mgr.list().is_empty();
+
     let mut pt_after = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt_after) };
     let fg_after = unsafe { GetForegroundWindow() } as usize as u64;
 
-    let destroy_res = mgr.destroy(&sb_id, false)?;
     let passed = clicks >= 2
         && typed == test_text
         && after_shot.non_blank_ratio > 0.05
+        && desktop_shot.non_blank_ratio > 0.05
+        && wait_win["ok"].as_bool().unwrap_or(false)
+        && win_resize["ok"].as_bool().unwrap_or(false)
+        && parallel_passed
         && pt_before.x == pt_after.x
         && pt_before.y == pt_after.y
         && fg_before == fg_after;
 
     Ok(json!({
         "passed": passed,
+        "version": env!("CARGO_PKG_VERSION"),
         "launched_pid": launched_pid,
         "desktop_name": summary.desktop_name,
         "elements_found": scan.elements.len(),
         "clicks_recorded": clicks,
         "typed_recorded": typed,
         "expected_text": test_text,
+        "wait_window_ok": wait_win["ok"],
+        "window_resize_ok": win_resize["ok"],
+        "desktop_shot_path": desktop_shot.path,
+        "desktop_shot_scope": desktop_shot.scope,
         "scan_annotated_shot": scan.screenshot.map(|s| s.path),
         "after_shot": after_shot.path,
         "after_non_blank_ratio": after_shot.non_blank_ratio,
@@ -337,6 +477,9 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         "after_client_is_uniform": after_shot.client_is_uniform,
         "after_is_uniform": after_shot.is_uniform,
         "capture_method": after_shot.method,
+        "parallel_passed": parallel_passed,
+        "parallel_duration_ms": par_res.duration_ms,
+        "active_sandboxes_after": mgr.list().len(),
         "cursor_before": [pt_before.x, pt_before.y],
         "cursor_after": [pt_after.x, pt_after.y],
         "cursor_unchanged": pt_before.x == pt_after.x && pt_before.y == pt_after.y,

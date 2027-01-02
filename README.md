@@ -1,58 +1,103 @@
-# sandbox-mcp
+# sandbox-mcp (v0.2.0)
 
-轻量级 Rust MCP Server + CLI，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中执行开发、编译、测试与真实 GUI 鼠标/键盘交互，**全程零弹窗、零抢焦点、零鼠标漂移、零剪贴板污染**。
+轻量级 Rust **MCP Server + 本地 TCP Daemon + 全功能 CLI**，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中**并行运行多沙箱/多项目测试**并执行**完整零干扰 Computer Use**，**全程零弹窗、零抢焦点、零鼠标漂移、零宿主机剪贴板污染**。
 
-## 为什么做它（来自真实踩坑沉淀）
+- 仓库：https://github.com/yaoming00268/sandbox-mcp
+- 发布包：`sandbox-mcp-v0.2.0-win64.zip`（含 `sandbox-mcp.exe`、`sandbox_gl_mirror.dll`、`install.ps1` 及完整 Skill 包）
 
-1. **零桌面干扰的真实点击**：不调用 `SetCursorPos` / `SendInput` / `mouse_event` / `keybd_event` / `SetForegroundWindow` / `SwitchDesktop`。所有窗口枚举、控件扫描、截图与鼠标/键盘消息均在绑定到私有隐藏桌面 (`WinSta0\SandboxMcp_<id>`) 的独立 OS 线程上执行，通过 `PostMessageW` / `BM_CLICK` / `PrintWindow(PW_RENDERFULLCONTENT)` 驱动。
-2. **修掉 PowerShell 空环境变量隐式回注**：显式提供 `use_win_fonts: bool` 与 `--no-win-fonts`，防止 `QT_QPA_FONTDIR` 被误回注为 `C:\Windows\Fonts`，确保回退宽字体测试真实生效。
-3. **内置高 DPI 与目录隔离**：原生支持 `dpi_scale`（`QT_SCALE_FACTOR`）、`isolate_appdata` 以及独立 `tmp/`、`config/`、`models/`、`drop/`、`shots/` 目录隔离。
-4. **零孤儿进程**：`CreateProcessW` 使用 `CREATE_SUSPENDED` 创建并在 `ResumeThread` 前立即加入 Job Object（`KILL_ON_JOB_CLOSE` + `DIE_ON_UNHANDLED_EXCEPTION`），销毁沙箱即刻回收整棵进程树。
-5. **批量自治 + Set-of-Marks (SoM)**：`sandbox_scan_ui` 生成编号标签 `#1`/`#2` 与标注 PNG；`sandbox_batch` 单轮执行整串动作并在末尾统一截图，大幅节省上下文 Token。
+## v0.2.0 核心升级
 
-## 14 个 MCP 工具
+1. **多沙箱并行与项目级隔离**：
+   - `sandbox_create` 新增 `project`、`tags`、`reuse_if_exists`，按 `sandbox_id`、`project/name` 或唯一 `name` 寻址；
+   - `sandbox_list` 支持按 `project`、`tag`、`mode` 过滤；`sandbox_destroy` 支持批量 `sandbox_ids`、按 `project` 或 `--all` 销毁；
+   - 新增 **`sandbox_parallel_exec`**（CLI: `parallel-run`）：多线程并发在多个独立沙箱中执行任务，支持 `max_concurrency`、`fail_fast` 与临时沙箱自动回收；
+   - MCP stdio 升级为并发线程分发（不再串行阻塞并行工具调用）；
+   - 新增中性环境变量 `SANDBOX_MCP_ID` / `SANDBOX_MCP_NAME` / `SANDBOX_MCP_PROJECT` / `SANDBOX_MCP_ROOT` / `SANDBOX_MCP_TMP` / `SANDBOX_MCP_SHOTS`（保留原有 `CHIERI_*` 兼容）。
+2. **完整零干扰 Computer Use（19 个 MCP 工具）**：
+   - **统一观察-动作-观察闭环** `sandbox_computer_use`（支持单步/多步、`coord_space: "normalized_1000" | "pixel"`、`observe: "screenshot" | "scan_ui" | "none"`、坐标网格与虚拟光标准星）；
+   - **隐藏桌面合成截图** `sandbox_screenshot(scope="desktop")`：按 Z 序合成所有可见顶层窗口，支持 `grid` / `grid_normalized` / `show_cursor` 与 OpenGL `GlMirror` 回退；
+   - **增强鼠标与键盘**：支持 `triple_click`、`hover(dwell_ms)`、`hscroll`、`button`/`direction`/`clicks`、`normalized_1000` 坐标映射、完整 VK 键表（OEM 标点、导航键、小键盘、Win/Apps）+ `MapVirtualKeyW` 扫描码 `lParam`、`key_down`/`key_up`、`repeat`、`clear_first`、`char_delay_ms`；
+   - **零干扰窗口管理** `sandbox_window`（`focus`/`move`/`resize`/`set_bounds`/`minimize`/`maximize`/`restore`/`close`/`info`/`find`/`read_text`，全程不调 `SetForegroundWindow`）；
+   - **智能等待** `sandbox_wait`（`window`/`ui`/`visual_change`/`idle`/`exit`）；
+   - **每沙箱隔离虚拟剪贴板** `sandbox_clipboard`（`get`/`set`/`clear`/`paste`/`copy_control`，零接触宿主机剪贴板）。
+3. **持久化本地 TCP Daemon + 完整 CLI + 封装 Skill 包**：
+   - 新增 `daemon [start|stop|status]`（监听 `127.0.0.1` + 随机令牌，状态文件位于 `%LOCALAPPDATA%\Temp\sandbox_mcp\daemon.json`），所有 CLI 子命令跨进程共享活跃沙箱；
+   - `mcp --connect-daemon` 可让 MCP 客户端与 CLI 共享同一组沙箱；
+   - 完整 Skill 包位于 `skill/sandbox-mcp/`，附 `install.ps1` 一键安装脚本。
 
-| 工具 | 作用 |
-| --- | --- |
-| `sandbox_status` | 查看引擎能力、活跃沙箱与零干扰保证 |
-| `sandbox_create` | 创建隔离沙箱（`desktop` / `offscreen` / `console`，可选内存/进程上限、`use_win_fonts`、`dpi_scale`、`software_render`） |
-| `sandbox_list` | 列出活跃沙箱、存活 PID 数与缓存 SoM 标签数 |
-| `sandbox_destroy` | 终结 Job 内所有进程、关闭隐藏桌面，可选删除沙箱目录 |
-| `sandbox_exec` | 在沙箱内同步执行构建/测试命令（带超时、双管道并发排空防死锁） |
-| `sandbox_launch` | 将 GUI/后台进程直接启动到私有隐藏桌面，可选等待首窗出现 |
-| `sandbox_windows` | 仅枚举沙箱隐藏桌面内的顶层窗口 |
-| `sandbox_scan_ui` | 扫描子控件生成 SoM 编号标签并可选输出标注 PNG |
-| `sandbox_screenshot` | `PrintWindow(PW_RENDERFULLCONTENT)` 截图（含**客户区**纯色/白屏检测 `client_is_uniform` / `client_content_variance_ratio`、`PrintWindow(0)`/`WM_PRINT`/`WM_PRINTCLIENT` 自动回退，以及硬件 OpenGL/WGL 共享内存镜像回退 `PrintWindow+GlMirror`；已移除会在隐藏桌面下泄漏宿主机真实桌面的 `BitBlt(GetDC)`），支持裁剪、降采样、SoM 标注与 inline `image` |
-| `sandbox_mouse` | 窗口相对坐标或 `#tag` 的零干扰鼠标操作（`click`/`double_click`/`right_click`/`middle_click`/`drag`/`scroll`，支持 `post`/`auto`/`bm_click`） |
-| `sandbox_keyboard` | 零干扰键盘输入（Unicode/中文 `type`、命名按键 `key`、组合键 `hotkey`） |
-| `sandbox_batch` | 单次工具调用执行多步 UI 动作并在末尾统一截图（支持 `include_image: true` 直接回传 MCP `image` 块） |
-| `sandbox_file_ops` | 严格限制在沙箱根目录内的 `list`/`read`/`read_image`/`write`/`delete`（防路径穿越与符号链接逃逸；`read` 自动识别 `png`/`jpg`/`webp`/`gif`/`bmp` 并以 MCP `image` 块返回，不再输出乱码） |
-| `sandbox_process` | 查询 Job Object 进程列表与峰值内存，按成员校验终结指定 PID 或全杀 |
+## 19 个 MCP 工具
 
-## CLI 用法
+| 分类 | 工具 | 作用 |
+| --- | --- | --- |
+| 生命周期与并行 | `sandbox_status` | 引擎健康状态、活跃沙箱及零干扰标志 |
+| | `sandbox_create` | 创建隔离沙箱（支持 `project`、`tags`、`reuse_if_exists`、`software_render` 等） |
+| | `sandbox_list` | 列出活跃沙箱（支持按 `project` / `tag` / `mode` 过滤） |
+| | `sandbox_destroy` | 销毁单个、多个、整项目或全部沙箱 |
+| | `sandbox_exec` | 同步执行命令（超时、双管道并发排空） |
+| | `sandbox_parallel_exec` | 并发在多个独立沙箱中执行任务并自动清理临时沙箱 |
+| | `sandbox_launch` | 将 GUI/后台进程启动到私有隐藏桌面 |
+| | `sandbox_process` | 查询 Job Object PID 与峰值内存，按成员校验终结进程 |
+| 文件 | `sandbox_file_ops` | 沙箱根目录内受限 `list`/`read`/`read_image`/`write`/`delete`（图片自动回传 MCP `image` 块） |
+| Computer Use | `sandbox_computer_use` | 统一观察-动作-观察闭环（支持批量、`normalized_1000`、网格与光标准星） |
+| | `sandbox_windows` | 枚举隐藏桌面内的顶层窗口 |
+| | `sandbox_window` | 零干扰窗口管理（`focus`/`move`/`resize`/`set_bounds`/`minimize`/`maximize`/`restore`/`close`/`info`/`find`/`read_text`） |
+| | `sandbox_scan_ui` | 扫描子控件生成 SoM 编号标签 `#1`/`#2` 与标注 PNG |
+| | `sandbox_screenshot` | `window`/`desktop` 合成截图（客户区白屏检测、`GlMirror` 回退、网格与光标准星） |
+| | `sandbox_mouse` | 零干扰鼠标（`click`/`double_click`/`triple_click`/`right_click`/`middle_click`/`move`/`hover`/`down`/`up`/`drag`/`scroll`/`hscroll`） |
+| | `sandbox_keyboard` | 零干扰键盘（`type`/`key`/`key_down`/`key_up`/`hotkey`，完整 VK 与扫描码） |
+| | `sandbox_wait` | 智能等待（`window`/`ui`/`visual_change`/`idle`/`exit`） |
+| | `sandbox_clipboard` | 沙箱隔离虚拟剪贴板（`get`/`set`/`clear`/`paste`/`copy_control`） |
+| | `sandbox_batch` | 单轮执行多步 UI/窗口/剪贴板/等待序列并可选末尾截图 |
+
+## CLI 快速上手
 
 ```powershell
-# 启动 MCP stdio 服务（已注册到 mcp_config.json 后由宿主自动拉起）
-sandbox-mcp.exe mcp
+# 查看版本与帮助
+sandbox-mcp.exe --version
+sandbox-mcp.exe --help
 
-# 自检：创建隐藏桌面 + Win32 测试窗 + SoM 标注 + PostMessage/BM_CLICK + 中文输入 + 光标/焦点零漂移校验
+# 自检：隐藏桌面 + 窗口管理 + 虚拟剪贴板 + 桌面合成截图 + 双项目并行隔离测试
 sandbox-mcp.exe selftest
 
-# 一次性沙箱执行命令
-sandbox-mcp.exe run --mode offscreen --no-win-fonts --dpi 1.25 --software-render --cwd . -- pytest tests\test_ui_layout_audit.py -q
+# 多项目并行测试（自动创建与销毁临时沙箱）
+sandbox-mcp.exe parallel-run --max-concurrency 4 `
+  --task "proj-alpha::cmd /c echo alpha_ok" `
+  --task "proj-beta::cmd /c echo beta_ok"
+
+# 持久 Daemon + 多沙箱隔离 + 完整 Computer Use
+sandbox-mcp.exe daemon start
+sandbox-mcp.exe create --name ui --project my-app --mode desktop --software-render
+sandbox-mcp.exe launch my-app/ui --wait-window-ms 5000 -- myapp.exe
+sandbox-mcp.exe screenshot my-app/ui --scope desktop --grid-norm --show-cursor --out desk.png
+sandbox-mcp.exe computer-use my-app/ui --json '{"action":"click","x":500,"y":320}' --out obs.png
+sandbox-mcp.exe destroy --all
+sandbox-mcp.exe daemon stop
 ```
 
-## 构建（离线）
+更多细节请参阅：
+- [skill/sandbox-mcp/SKILL.md](skill/sandbox-mcp/SKILL.md)
+- [skill/sandbox-mcp/references/computer-use-guide.md](skill/sandbox-mcp/references/computer-use-guide.md)
+- [skill/sandbox-mcp/references/cli-reference.md](skill/sandbox-mcp/references/cli-reference.md)
+
+## 安装 Skill 与离线构建
 
 ```powershell
-cargo build --release --offline
+# 一键安装 Skill 并注册 MCP（可选 -ConnectDaemon 共享 CLI 沙箱）
+.\install.ps1 -RegisterMcp
+
+# 离线构建工作区（含 sandbox-mcp.exe 与 sandbox_gl_mirror.dll）
+cargo build --workspace --release --offline
+cargo test --workspace --offline
 ```
 
-## 已知边界
+> 若在 Visual Studio 2026 环境下提示 `linker link.exe not found`，先调用 `vcvars64.bat`：
+> ```powershell
+> $bat = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
+> cmd /c "call `"$bat`" >nul && cargo build --workspace --release --offline"
+> ```
 
-- 经典 Win32 子控件支持完整的 `EnumChildWindows` SoM 编号标签；Qt6 / WebView2 等自绘（alien widget）窗口请结合 `sandbox_screenshot` + 窗口相对坐标 `(x, y)` 点击（已实测 Qt6 `QPushButton` 与 `QLineEdit` 中文输入均在隐藏桌面下正常生效）。
-- 依赖 Windows Job Object UI 限制的沙箱内进程无法读写宿主机剪贴板；如需在隐藏桌面内使用 `Ctrl+V`，请改用 `sandbox_keyboard(action="type")` 直接输入文本。
-- 硬件 OpenGL / `glow` / WebView2 窗口在非活动隐藏桌面下若截图出现纯白/纯色客户区（`client_is_uniform: true` / `is_uniform: true`），`sandbox_screenshot` 会自动回退尝试 `PrintWindow(0)` → `WM_PRINT` → `WM_PRINTCLIENT` → `GlMirror`。在 `sandbox_create` 中开启 `software_render: true`（或 CLI `--software-render`）后：
-  1. 注入软件光栅化环境变量（`QT_OPENGL=software`、`QT_QUICK_BACKEND=software`、`QSG_RHI_BACKEND=software`、`QSG_RENDER_LOOP=basic`、`SDL_RENDER_DRIVER=software`、`LIBGL_ALWAYS_SOFTWARE=1`、`GALLIUM_DRIVER=llvmpipe` 及 WebView2 SwiftShader 参数）；
-  2. 若同目录存在 `sandbox_gl_mirror.dll`（随 `cargo build --workspace --release --offline` 一并编译，仅 ~126 KB），在 `CreateProcessW` 挂起态自动注入，挂钩 `gdi32full.dll!SwapBuffers` 与 `opengl32.dll!wglSwapBuffers`，通过 `Local\SandboxMcpGl_<hwnd_hex>` seqlock 共享内存按需 `glReadPixels` 回读真实 OpenGL 帧并合成进 `PrintWindow` 客户区（支持 OpenGL 1.1–4.6 硬件 ICD，全程不干扰用户桌面/焦点/鼠标）。
-  3. **安全修复**：移除了 `BitBlt(GetDC(hwnd))` 回退，彻底杜绝隐藏桌面下误读宿主机真实桌面像素的问题。
+## 安全与已知边界
+
+- 已彻底移除会在隐藏桌面下误读宿主机像素的 `BitBlt(GetDC(hwnd))` 回退；
+- Job Object UI 限制阻止沙箱内进程访问宿主机剪贴板，请使用 `sandbox_clipboard` 或 `sandbox_keyboard(action="type")`；
+- 硬件 OpenGL / `glow` / WebView2 窗口若在隐藏桌面出现纯白客户区，请创建沙箱时启用 `software_render: true`（或 `--software-render`），自动启用 Mesa/SwiftShader 与同目录 `sandbox_gl_mirror.dll`。

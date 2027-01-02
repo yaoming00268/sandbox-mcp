@@ -1,5 +1,9 @@
 # Rust build artifacts
 target/
+target_build/
+dist/
+*.old.exe
+*.exe.old
 
 # Logs and temporary outputs
 *.log

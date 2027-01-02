@@ -3,21 +3,23 @@
 //! batch automation, and sandbox-scoped file operations.
 
 use crate::models::{
-    CachedTag, CaptureResult, CreateSandboxRequest, CropRect, ExecResult, JobStats,
-    KeyboardRequest, MouseRequest, PriorityLevel, SandboxDirs, SandboxMode, SandboxSummary,
-    ScanUiResult, WindowInfo,
+    CachedTag, CaptureResult, ClipboardRequest, CreateSandboxRequest, CropRect, ExecResult,
+    JobStats, KeyboardRequest, MouseRequest, ParallelExecResult, ParallelTaskResult,
+    ParallelTaskSpec, PriorityLevel, SandboxDirs, SandboxMode, SandboxSummary, ScanUiResult,
+    WaitRequest, WindowInfo, WindowOpRequest,
 };
-use crate::win32_desk::{HiddenDesktop, KeyboardEventSpec, MouseEventSpec};
+use crate::win32_desk::{HiddenDesktop, KeyboardEventSpec, MouseEventSpec, WindowOpSpec};
 use crate::win32_job::SandboxJob;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,7 +82,29 @@ fn build_command_line(cmd: &[String]) -> Result<String> {
     Ok(cmd.iter().map(|s| quote_win_arg(s)).collect::<Vec<_>>().join(" "))
 }
 
-fn build_env_map(req: &CreateSandboxRequest, dirs: &SandboxDirs) -> HashMap<String, String> {
+fn sanitize_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn build_env_map(
+    id: &str,
+    name: &str,
+    req: &CreateSandboxRequest,
+    dirs: &SandboxDirs,
+) -> HashMap<String, String> {
     let mut map: HashMap<String, String> = HashMap::new();
     for (k, v) in std::env::vars() {
         map.insert(k, v);
@@ -100,6 +124,16 @@ fn build_env_map(req: &CreateSandboxRequest, dirs: &SandboxDirs) -> HashMap<Stri
     set(&mut map, "TEMP", dirs.tmp.clone());
     set(&mut map, "TMP", dirs.tmp.clone());
     set(&mut map, "TMPDIR", dirs.tmp.clone());
+    // Neutral v0.2.0 env vars
+    set(&mut map, "SANDBOX_MCP_ID", id.to_string());
+    set(&mut map, "SANDBOX_MCP_NAME", name.to_string());
+    if let Some(ref proj) = req.project {
+        set(&mut map, "SANDBOX_MCP_PROJECT", proj.clone());
+    }
+    set(&mut map, "SANDBOX_MCP_ROOT", dirs.root.clone());
+    set(&mut map, "SANDBOX_MCP_TMP", dirs.tmp.clone());
+    set(&mut map, "SANDBOX_MCP_SHOTS", dirs.shots.clone());
+    // Legacy compatibility env vars preserved
     set(&mut map, "CHIERI_SANDBOX_MODE", "1".into());
     set(&mut map, "CHIERI_SANDBOX_ROOT", dirs.root.clone());
     set(&mut map, "CHIERI_MODELS_DIR", dirs.models.clone());
@@ -387,6 +421,8 @@ fn read_handle_to_vec(h: HANDLE, max_bytes: usize) -> (Vec<u8>, bool) {
 pub struct SandboxInstance {
     pub id: String,
     pub name: String,
+    pub project: Option<String>,
+    pub tags: Vec<String>,
     pub mode: SandboxMode,
     pub ui_limits: bool,
     pub priority: PriorityLevel,
@@ -398,6 +434,9 @@ pub struct SandboxInstance {
     pub dirs: SandboxDirs,
     pub env_map: HashMap<String, String>,
     pub created_at: String,
+    pub last_used_at: String,
+    pub virtual_clipboard: String,
+    pub last_cursor: Option<(i32, i32)>,
     pub job: SandboxJob,
     pub desktop: Option<HiddenDesktop>,
     pub cached_tags: HashMap<usize, CachedTag>,
@@ -405,10 +444,25 @@ pub struct SandboxInstance {
 }
 
 impl SandboxInstance {
+    pub fn touch(&mut self) {
+        self.last_used_at = Utc::now().to_rfc3339();
+    }
+
     pub fn summary(&self) -> SandboxSummary {
+        let stats = self.job.stats();
+        let window_count = self
+            .desktop
+            .as_ref()
+            .and_then(|d| d.list_windows(false).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let peak_memory_mb = ((stats.peak_job_memory_bytes.max(stats.peak_process_memory_bytes)) as f64)
+            / (1024.0 * 1024.0);
         SandboxSummary {
             sandbox_id: self.id.clone(),
             name: self.name.clone(),
+            project: self.project.clone(),
+            tags: self.tags.clone(),
             mode: self.mode,
             desktop_name: self.desktop.as_ref().map(|d| d.lp_desktop.clone()),
             ui_limits: self.ui_limits,
@@ -420,7 +474,10 @@ impl SandboxInstance {
             cwd: self.cwd.clone(),
             dirs: self.dirs.clone(),
             created_at: self.created_at.clone(),
-            active_pids: self.job.list_pids().len(),
+            last_used_at: self.last_used_at.clone(),
+            active_pids: stats.active_processes as usize,
+            window_count,
+            peak_memory_mb: (peak_memory_mb * 100.0).round() / 100.0,
             cached_tags: self.cached_tags.len(),
         }
     }
@@ -635,12 +692,46 @@ impl SandboxManager {
         }
     }
 
-    fn get_sb(&self, sandbox_id: &str) -> Result<Arc<Mutex<SandboxInstance>>> {
+    fn resolve_sb(&self, id_or_name: &str) -> Result<Arc<Mutex<SandboxInstance>>> {
         let guard = self.sandboxes.lock();
-        guard
-            .get(sandbox_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("sandbox '{sandbox_id}' not found"))
+        if let Some(sb) = guard.get(id_or_name) {
+            return Ok(sb.clone());
+        }
+        // Try project/name match
+        if let Some((proj, name)) = id_or_name.split_once('/') {
+            let mut hits: Vec<Arc<Mutex<SandboxInstance>>> = Vec::new();
+            for sb_arc in guard.values() {
+                let sb = sb_arc.lock();
+                if sb.project.as_deref() == Some(proj) && sb.name == name {
+                    hits.push(sb_arc.clone());
+                }
+            }
+            if hits.len() == 1 {
+                return Ok(hits.pop().unwrap());
+            }
+            if hits.len() > 1 {
+                bail!("ambiguous sandbox selector '{id_or_name}' matched {} sandboxes", hits.len());
+            }
+        }
+        // Try unique name match
+        let mut name_hits: Vec<Arc<Mutex<SandboxInstance>>> = Vec::new();
+        for sb_arc in guard.values() {
+            let sb = sb_arc.lock();
+            if sb.name == id_or_name {
+                name_hits.push(sb_arc.clone());
+            }
+        }
+        match name_hits.len() {
+            1 => Ok(name_hits.pop().unwrap()),
+            0 => Err(anyhow!("sandbox '{id_or_name}' not found")),
+            n => bail!("ambiguous sandbox name '{id_or_name}' matched {n} sandboxes; use sandbox_id or project/name"),
+        }
+    }
+
+    fn get_sb(&self, sandbox_id: &str) -> Result<Arc<Mutex<SandboxInstance>>> {
+        let sb_arc = self.resolve_sb(sandbox_id)?;
+        sb_arc.lock().touch();
+        Ok(sb_arc)
     }
 
     pub fn status(&self) -> Value {
@@ -655,11 +746,27 @@ impl SandboxManager {
             "touches_user_focus": false,
             "touches_user_clipboard": false,
             "active_sandboxes": summaries.len(),
+            "supports_multi_sandbox": true,
+            "supports_parallel_exec": true,
+            "supports_computer_use": true,
             "sandboxes": summaries
         })
     }
 
     pub fn create(&self, req: CreateSandboxRequest) -> Result<SandboxSummary> {
+        if req.reuse_if_exists {
+            if let Some(ref target_name) = req.name {
+                let guard = self.sandboxes.lock();
+                for sb_arc in guard.values() {
+                    let mut sb = sb_arc.lock();
+                    if &sb.name == target_name && sb.project == req.project {
+                        sb.touch();
+                        return Ok(sb.summary());
+                    }
+                }
+            }
+        }
+
         let short = &Uuid::new_v4().to_string()[..8];
         let id = format!("sb_{short}");
         let name = req.name.clone().unwrap_or_else(|| id.clone());
@@ -673,7 +780,13 @@ impl SandboxManager {
             .root_dir
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| base_tmp.join(&id));
+            .unwrap_or_else(|| {
+                if let Some(ref proj) = req.project {
+                    base_tmp.join(sanitize_segment(proj)).join(&id)
+                } else {
+                    base_tmp.join(&id)
+                }
+            });
         let dirs = SandboxDirs::from_root(&root_dir);
         dirs.ensure_all().context("failed creating sandbox directories")?;
 
@@ -690,10 +803,13 @@ impl SandboxManager {
             req.process_limit,
         )?;
 
-        let env_map = build_env_map(&req, &dirs);
+        let env_map = build_env_map(&id, &name, &req, &dirs);
+        let now = Utc::now().to_rfc3339();
         let inst = SandboxInstance {
             id: id.clone(),
             name,
+            project: req.project,
+            tags: req.tags,
             mode: req.mode,
             ui_limits: req.ui_limits,
             priority: req.priority,
@@ -704,7 +820,10 @@ impl SandboxManager {
             cwd: req.cwd,
             dirs,
             env_map,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: now.clone(),
+            last_used_at: now,
+            virtual_clipboard: String::new(),
+            last_cursor: None,
             job,
             desktop,
             cached_tags: HashMap::new(),
@@ -716,18 +835,50 @@ impl SandboxManager {
     }
 
     pub fn list(&self) -> Vec<SandboxSummary> {
+        self.list_filtered(None, None, None)
+    }
+
+    pub fn list_filtered(
+        &self,
+        project: Option<&str>,
+        tag: Option<&str>,
+        mode: Option<SandboxMode>,
+    ) -> Vec<SandboxSummary> {
         self.sandboxes
             .lock()
             .values()
-            .map(|sb| sb.lock().summary())
+            .filter_map(|sb_arc| {
+                let sb = sb_arc.lock();
+                if let Some(p) = project {
+                    if sb.project.as_deref() != Some(p) {
+                        return None;
+                    }
+                }
+                if let Some(t) = tag {
+                    if !sb.tags.iter().any(|x| x == t) {
+                        return None;
+                    }
+                }
+                if let Some(m) = mode {
+                    if sb.mode != m {
+                        return None;
+                    }
+                }
+                Some(sb.summary())
+            })
             .collect()
     }
 
     pub fn destroy(&self, sandbox_id: &str, remove_files: bool) -> Result<Value> {
+        let resolved_id = {
+            let sb_arc = self.resolve_sb(sandbox_id)?;
+            let id = sb_arc.lock().id.clone();
+            id
+        };
         let sb_arc = self
             .sandboxes
             .lock()
-            .remove(sandbox_id)
+            .remove(&resolved_id)
             .ok_or_else(|| anyhow!("sandbox '{sandbox_id}' not found"))?;
         let root_dir = {
             let sb = sb_arc.lock();
@@ -739,17 +890,254 @@ impl SandboxManager {
 
         let mut removed = false;
         if remove_files {
-            // Brief wait for OS handles from terminated child to release
             thread::sleep(Duration::from_millis(80));
             let _ = std::fs::remove_dir_all(&root_dir);
             removed = !Path::new(&root_dir).exists();
         }
         Ok(json!({
             "destroyed": true,
-            "sandbox_id": sandbox_id,
+            "sandbox_id": resolved_id,
             "root_dir": root_dir,
             "files_removed": removed
         }))
+    }
+
+    pub fn destroy_many(
+        &self,
+        sandbox_id: Option<&str>,
+        sandbox_ids: Option<&[String]>,
+        project: Option<&str>,
+        all: bool,
+        remove_files: bool,
+    ) -> Result<Value> {
+        if let (Some(id), None, None, false) = (sandbox_id, sandbox_ids, project, all) {
+            return self.destroy(id, remove_files);
+        }
+        let mut target_ids: Vec<String> = Vec::new();
+        if all {
+            target_ids = self.sandboxes.lock().keys().cloned().collect();
+        } else {
+            if let Some(id) = sandbox_id {
+                let resolved = self.resolve_sb(id)?.lock().id.clone();
+                if !target_ids.contains(&resolved) {
+                    target_ids.push(resolved);
+                }
+            }
+            if let Some(ids) = sandbox_ids {
+                for id in ids {
+                    if let Ok(sb_arc) = self.resolve_sb(id) {
+                        let resolved = sb_arc.lock().id.clone();
+                        if !target_ids.contains(&resolved) {
+                            target_ids.push(resolved);
+                        }
+                    }
+                }
+            }
+            if let Some(p) = project {
+                let guard = self.sandboxes.lock();
+                for (id, sb_arc) in guard.iter() {
+                    if sb_arc.lock().project.as_deref() == Some(p) && !target_ids.contains(id) {
+                        target_ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        let mut destroyed = Vec::new();
+        let mut errors = Vec::new();
+        for id in target_ids {
+            match self.destroy(&id, remove_files) {
+                Ok(v) => destroyed.push(v),
+                Err(e) => errors.push(json!({"sandbox_id": id, "error": e.to_string()})),
+            }
+        }
+        Ok(json!({
+            "ok": errors.is_empty(),
+            "destroyed_count": destroyed.len(),
+            "destroyed": destroyed,
+            "errors": errors
+        }))
+    }
+
+    pub fn parallel_exec(
+        &self,
+        tasks: Vec<ParallelTaskSpec>,
+        max_concurrency: usize,
+        fail_fast: bool,
+    ) -> Result<ParallelExecResult> {
+        let total = tasks.len();
+        if total == 0 {
+            return Ok(ParallelExecResult {
+                ok: true,
+                total: 0,
+                succeeded: 0,
+                failed: 0,
+                duration_ms: 0,
+                results: Vec::new(),
+            });
+        }
+        let workers = max_concurrency.max(1).min(16).min(total);
+        let overall_start = Instant::now();
+        let queue = Arc::new(Mutex::new(
+            tasks
+                .into_iter()
+                .enumerate()
+                .collect::<VecDeque<(usize, ParallelTaskSpec)>>(),
+        ));
+        let results_slot: Arc<Mutex<Vec<Option<ParallelTaskResult>>>> =
+            Arc::new(Mutex::new(vec![None; total]));
+        let aborted = Arc::new(AtomicBool::new(false));
+
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let q = queue.clone();
+                let slots = results_slot.clone();
+                let ab = aborted.clone();
+                scope.spawn(move || {
+                    loop {
+                        if fail_fast && ab.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some((idx, task)) = q.lock().pop_front() else {
+                            break;
+                        };
+                        let tid = task
+                            .task_id
+                            .clone()
+                            .unwrap_or_else(|| format!("task_{idx}"));
+                        let t_start = Instant::now();
+                        let (sb_id_res, is_ephemeral, proj) = if let Some(ref existing_id) = task.sandbox_id {
+                            let resolved = self.resolve_sb(existing_id).map(|arc| {
+                                let sb = arc.lock();
+                                (sb.id.clone(), sb.project.clone())
+                            });
+                            match resolved {
+                                Ok((rid, p)) => (Ok(rid), false, p),
+                                Err(e) => (Err(e), false, None),
+                            }
+                        } else {
+                            let mut creq = task.create.clone().unwrap_or_else(|| CreateSandboxRequest {
+                                name: Some(tid.clone()),
+                                project: None,
+                                tags: vec!["parallel".into()],
+                                reuse_if_exists: false,
+                                cwd: task.cwd.clone(),
+                                root_dir: None,
+                                mode: SandboxMode::Offscreen,
+                                ui_limits: true,
+                                memory_limit_mb: None,
+                                process_limit: None,
+                                priority: PriorityLevel::BelowNormal,
+                                use_win_fonts: true,
+                                dpi_scale: None,
+                                isolate_appdata: false,
+                                software_render: false,
+                                cargo_jobs: 2,
+                                env: HashMap::new(),
+                            });
+                            if creq.name.is_none() {
+                                creq.name = Some(tid.clone());
+                            }
+                            let p = creq.project.clone();
+                            (self.create(creq).map(|s| s.sandbox_id), true, p)
+                        };
+
+                        let task_result = match sb_id_res {
+                            Err(e) => ParallelTaskResult {
+                                task_id: tid,
+                                sandbox_id: task.sandbox_id.clone(),
+                                project: proj,
+                                ok: false,
+                                exit_code: -1,
+                                timed_out: false,
+                                duration_ms: t_start.elapsed().as_millis() as u64,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                truncated: false,
+                                error: Some(e.to_string()),
+                            },
+                            Ok(sid) => {
+                                let exec_res = self.exec(
+                                    &sid,
+                                    &task.cmd,
+                                    task.cwd.as_deref(),
+                                    task.timeout_ms,
+                                    task.max_output_bytes,
+                                    if task.env.is_empty() { None } else { Some(&task.env) },
+                                );
+                                let should_destroy = task.destroy_after.unwrap_or(is_ephemeral);
+                                if should_destroy {
+                                    let _ = self.destroy(&sid, true);
+                                }
+                                match exec_res {
+                                    Ok(er) => ParallelTaskResult {
+                                        task_id: tid,
+                                        sandbox_id: Some(sid),
+                                        project: proj,
+                                        ok: er.exit_code == 0 && !er.timed_out,
+                                        exit_code: er.exit_code,
+                                        timed_out: er.timed_out,
+                                        duration_ms: er.duration_ms,
+                                        stdout: er.stdout,
+                                        stderr: er.stderr,
+                                        truncated: er.truncated,
+                                        error: None,
+                                    },
+                                    Err(e) => ParallelTaskResult {
+                                        task_id: tid,
+                                        sandbox_id: Some(sid),
+                                        project: proj,
+                                        ok: false,
+                                        exit_code: -1,
+                                        timed_out: false,
+                                        duration_ms: t_start.elapsed().as_millis() as u64,
+                                        stdout: String::new(),
+                                        stderr: String::new(),
+                                        truncated: false,
+                                        error: Some(e.to_string()),
+                                    },
+                                }
+                            }
+                        };
+
+                        if !task_result.ok && fail_fast {
+                            ab.store(true, Ordering::Release);
+                        }
+                        slots.lock()[idx] = Some(task_result);
+                    }
+                });
+            }
+        });
+
+        let results: Vec<ParallelTaskResult> = results_slot
+            .lock()
+            .drain(..)
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.unwrap_or_else(|| ParallelTaskResult {
+                    task_id: format!("task_{i}"),
+                    sandbox_id: None,
+                    project: None,
+                    ok: false,
+                    exit_code: -1,
+                    timed_out: false,
+                    duration_ms: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    error: Some("skipped due to fail_fast".into()),
+                })
+            })
+            .collect();
+        let succeeded = results.iter().filter(|r| r.ok).count();
+        let failed = total - succeeded;
+        Ok(ParallelExecResult {
+            ok: failed == 0,
+            total,
+            succeeded,
+            failed,
+            duration_ms: overall_start.elapsed().as_millis() as u64,
+            results,
+        })
     }
 
     pub fn exec(
@@ -888,6 +1276,9 @@ impl SandboxManager {
                     downscale,
                     None,
                     Some(elements.clone()),
+                    false,
+                    false,
+                    sb.last_cursor,
                     return_base64,
                 )?)
             } else {
@@ -930,9 +1321,51 @@ impl SandboxManager {
         annotate: bool,
         return_base64: bool,
     ) -> Result<CaptureResult> {
+        self.screenshot_ext(
+            sandbox_id,
+            hwnd,
+            "window",
+            downscale,
+            crop,
+            annotate,
+            false,
+            false,
+            false,
+            return_base64,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn screenshot_ext(
+        &self,
+        sandbox_id: &str,
+        hwnd: Option<u64>,
+        scope: &str,
+        downscale: f32,
+        crop: Option<CropRect>,
+        annotate: bool,
+        grid: bool,
+        grid_normalized: bool,
+        show_cursor: bool,
+        return_base64: bool,
+    ) -> Result<CaptureResult> {
         let sb_arc = self.get_sb(sandbox_id)?;
         let sb = sb_arc.lock();
         let desk = sb.require_desktop()?;
+        let cursor_pos = if show_cursor { sb.last_cursor } else { None };
+        let fname = format!("shot_{}.png", Utc::now().format("%H%M%S_%3f"));
+        let save_path = Path::new(&sb.dirs.shots).join(fname).to_string_lossy().into_owned();
+        if scope.eq_ignore_ascii_case("desktop") {
+            return desk.capture_desktop(
+                save_path,
+                downscale,
+                crop,
+                grid,
+                grid_normalized,
+                cursor_pos,
+                return_base64,
+            );
+        }
         let target_hwnd = hwnd.or(sb.last_top_hwnd);
         let annotate_els = if annotate {
             let (_, els) = desk.scan_ui(target_hwnd, false)?;
@@ -940,61 +1373,103 @@ impl SandboxManager {
         } else {
             None
         };
-        let fname = format!("shot_{}.png", Utc::now().format("%H%M%S_%3f"));
-        let save_path = Path::new(&sb.dirs.shots).join(fname).to_string_lossy().into_owned();
-        desk.capture(target_hwnd, save_path, downscale, crop, annotate_els, return_base64)
+        desk.capture(
+            target_hwnd,
+            save_path,
+            downscale,
+            crop,
+            annotate_els,
+            grid,
+            grid_normalized,
+            cursor_pos,
+            return_base64,
+        )
     }
 
     pub fn mouse(&self, req: &MouseRequest) -> Result<Value> {
         let sb_arc = self.get_sb(&req.sandbox_id)?;
-        let sb = sb_arc.lock();
-        let desk = sb.require_desktop()?;
+        let (res, new_cursor, top_hwnd) = {
+            let sb = sb_arc.lock();
+            let desk = sb.require_desktop()?;
 
-        let (top_hwnd, target_hwnd, rel_x, rel_y) = if let Some(tag) = req.tag {
-            let cached = sb
-                .cached_tags
-                .get(&tag)
-                .ok_or_else(|| anyhow!("tag #{tag} not found; call sandbox_scan_ui first"))?;
-            (req.hwnd.unwrap_or(cached.top_hwnd), Some(cached.hwnd), cached.center_x, cached.center_y)
-        } else {
-            let top = match req.hwnd.or(sb.last_top_hwnd) {
-                Some(h) => h,
-                None => {
-                    let wins = desk.list_windows(false)?;
-                    wins.first()
-                        .ok_or_else(|| anyhow!("no visible window on sandbox desktop"))?
-                        .hwnd
-                }
+            let (top_hwnd, target_hwnd, rel_x, rel_y, effective_coord_space) =
+                if let Some(tag) = req.tag {
+                    let cached = sb
+                        .cached_tags
+                        .get(&tag)
+                        .ok_or_else(|| anyhow!("tag #{tag} not found; call sandbox_scan_ui first"))?;
+                    (
+                        req.hwnd.unwrap_or(cached.top_hwnd),
+                        Some(cached.hwnd),
+                        cached.center_x,
+                        cached.center_y,
+                        "pixel".to_string(),
+                    )
+                } else {
+                    let top = match req.hwnd.or(sb.last_top_hwnd) {
+                        Some(h) => h,
+                        None => {
+                            let wins = desk.list_windows(false)?;
+                            wins.first()
+                                .ok_or_else(|| anyhow!("no visible window on sandbox desktop"))?
+                                .hwnd
+                        }
+                    };
+                    let (x, y, cs) = match (req.x, req.y) {
+                        (Some(x), Some(y)) => (x, y, req.coord_space.clone()),
+                        _ => {
+                            if let Some((lx, ly)) = sb.last_cursor {
+                                (lx, ly, "pixel".to_string())
+                            } else {
+                                return Err(anyhow!(
+                                    "mouse requires either 'tag', 'x'+'y', or a prior cursor position"
+                                ));
+                            }
+                        }
+                    };
+                    (top, None, x, y, cs)
+                };
+
+            let (to_rel_x, to_rel_y) = if let Some(to_tag) = req.to_tag {
+                let c = sb
+                    .cached_tags
+                    .get(&to_tag)
+                    .ok_or_else(|| anyhow!("to_tag #{to_tag} not found"))?;
+                (Some(c.center_x), Some(c.center_y))
+            } else {
+                (req.to_x, req.to_y)
             };
-            let x = req.x.ok_or_else(|| anyhow!("mouse requires either 'tag' or 'x'+'y'"))?;
-            let y = req.y.ok_or_else(|| anyhow!("mouse requires either 'tag' or 'x'+'y'"))?;
-            (top, None, x, y)
-        };
 
-        let (to_rel_x, to_rel_y) = if let Some(to_tag) = req.to_tag {
-            let c = sb
-                .cached_tags
-                .get(&to_tag)
-                .ok_or_else(|| anyhow!("to_tag #{to_tag} not found"))?;
-            (Some(c.center_x), Some(c.center_y))
-        } else {
-            (req.to_x, req.to_y)
+            let r = desk.mouse(MouseEventSpec {
+                action: req.action.clone(),
+                top_hwnd,
+                target_hwnd,
+                rel_x,
+                rel_y,
+                to_rel_x,
+                to_rel_y,
+                coord_space: effective_coord_space,
+                button: req.button.clone(),
+                direction: req.direction.clone(),
+                clicks: req.clicks,
+                dwell_ms: req.dwell_ms,
+                steps: req.steps,
+                delta: req.delta.unwrap_or(-120),
+                button_mode: req.button_mode.clone(),
+                modifiers: req.modifiers.clone(),
+                post_delay_ms: req.post_delay_ms,
+            })?;
+            let cx = r.get("rel_x").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let cy = r.get("rel_y").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let cur = cx.zip(cy);
+            (r, cur, top_hwnd)
         };
-
-        desk.mouse(MouseEventSpec {
-            action: req.action.clone(),
-            top_hwnd,
-            target_hwnd,
-            rel_x,
-            rel_y,
-            to_rel_x,
-            to_rel_y,
-            steps: req.steps,
-            delta: req.delta.unwrap_or(-120),
-            button_mode: req.button_mode.clone(),
-            modifiers: req.modifiers.clone(),
-            post_delay_ms: req.post_delay_ms,
-        })
+        let mut sb = sb_arc.lock();
+        sb.last_top_hwnd = Some(top_hwnd);
+        if new_cursor.is_some() {
+            sb.last_cursor = new_cursor;
+        }
+        Ok(res)
     }
 
     pub fn keyboard(&self, req: &KeyboardRequest) -> Result<Value> {
@@ -1028,8 +1503,475 @@ impl SandboxManager {
             text: req.text.clone(),
             key: req.key.clone(),
             hotkey: req.hotkey.clone(),
+            repeat: req.repeat,
+            clear_first: req.clear_first,
+            char_delay_ms: req.char_delay_ms,
             post_delay_ms: req.post_delay_ms,
         })
+    }
+
+    pub fn window_op(&self, req: &WindowOpRequest) -> Result<Value> {
+        let sb_arc = self.get_sb(&req.sandbox_id)?;
+        let res = {
+            let sb = sb_arc.lock();
+            let desk = sb.require_desktop()?;
+            desk.window_op(WindowOpSpec {
+                op: req.op.clone(),
+                hwnd: req.hwnd,
+                title_contains: req.title_contains.clone(),
+                class_name: req.class_name.clone(),
+                pid: req.pid,
+                x: req.x,
+                y: req.y,
+                w: req.w,
+                h: req.h,
+            })?
+        };
+        if let Some(h) = res
+            .get("window")
+            .and_then(|w| w.get("hwnd"))
+            .and_then(|v| v.as_u64())
+        {
+            sb_arc.lock().last_top_hwnd = Some(h);
+        }
+        Ok(res)
+    }
+
+    pub fn clipboard_op(&self, req: &ClipboardRequest) -> Result<Value> {
+        let sb_arc = self.get_sb(&req.sandbox_id)?;
+        let op = req.op.trim().to_ascii_lowercase();
+        match op.as_str() {
+            "get" => {
+                let sb = sb_arc.lock();
+                Ok(json!({
+                    "ok": true,
+                    "op": "get",
+                    "text": sb.virtual_clipboard,
+                    "len": sb.virtual_clipboard.len(),
+                    "touches_user_clipboard": false
+                }))
+            }
+            "set" => {
+                let text = req.text.clone().unwrap_or_default();
+                let mut sb = sb_arc.lock();
+                sb.virtual_clipboard = text.clone();
+                Ok(json!({
+                    "ok": true,
+                    "op": "set",
+                    "len": text.len(),
+                    "touches_user_clipboard": false
+                }))
+            }
+            "clear" => {
+                let mut sb = sb_arc.lock();
+                sb.virtual_clipboard.clear();
+                Ok(json!({
+                    "ok": true,
+                    "op": "clear",
+                    "touches_user_clipboard": false
+                }))
+            }
+            "paste" => {
+                let text = {
+                    let sb = sb_arc.lock();
+                    sb.virtual_clipboard.clone()
+                };
+                let kb = KeyboardRequest {
+                    sandbox_id: req.sandbox_id.clone(),
+                    action: "type".into(),
+                    hwnd: req.hwnd,
+                    tag: req.tag,
+                    text: Some(text.clone()),
+                    key: None,
+                    hotkey: None,
+                    repeat: 1,
+                    clear_first: false,
+                    char_delay_ms: 0,
+                    post_delay_ms: 30,
+                };
+                let kb_res = self.keyboard(&kb)?;
+                Ok(json!({
+                    "ok": true,
+                    "op": "paste",
+                    "pasted_len": text.len(),
+                    "keyboard": kb_res,
+                    "touches_user_clipboard": false
+                }))
+            }
+            "copy_control" | "copy-control" => {
+                let target_hwnd = {
+                    let sb = sb_arc.lock();
+                    if let Some(tag) = req.tag {
+                        let cached = sb
+                            .cached_tags
+                            .get(&tag)
+                            .ok_or_else(|| anyhow!("tag #{tag} not found; call sandbox_scan_ui first"))?;
+                        cached.hwnd
+                    } else {
+                        req.hwnd.or(sb.last_top_hwnd).ok_or_else(|| {
+                            anyhow!("copy_control requires 'tag' or 'hwnd'")
+                        })?
+                    }
+                };
+                let wres = self.window_op(&WindowOpRequest {
+                    sandbox_id: req.sandbox_id.clone(),
+                    op: "read_text".into(),
+                    hwnd: Some(target_hwnd),
+                    title_contains: None,
+                    class_name: None,
+                    pid: None,
+                    x: None,
+                    y: None,
+                    w: None,
+                    h: None,
+                })?;
+                let text = wres
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                sb_arc.lock().virtual_clipboard = text.clone();
+                Ok(json!({
+                    "ok": true,
+                    "op": "copy_control",
+                    "hwnd": target_hwnd,
+                    "text": text,
+                    "touches_user_clipboard": false
+                }))
+            }
+            other => bail!("unsupported clipboard op: {other}"),
+        }
+    }
+
+    pub fn wait_for(&self, req: &WaitRequest) -> Result<Value> {
+        let sb_arc = self.get_sb(&req.sandbox_id)?;
+        let cond = req.condition.trim().to_ascii_lowercase();
+        let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 120_000));
+        let poll = Duration::from_millis(req.poll_interval_ms.clamp(30, 5_000));
+        let start = Instant::now();
+        let deadline = start + timeout;
+
+        match cond.as_str() {
+            "window" => {
+                let title_l = req.title_contains.as_deref().map(|s| s.to_ascii_lowercase());
+                let class_l = req.class_name.as_deref().map(|s| s.to_ascii_lowercase());
+                loop {
+                    let matches: Vec<WindowInfo> = {
+                        let sb = sb_arc.lock();
+                        let desk = sb.require_desktop()?;
+                        desk.list_windows(false)?
+                            .into_iter()
+                            .filter(|w| {
+                                if let Some(h) = req.hwnd {
+                                    if w.hwnd != h {
+                                        return false;
+                                    }
+                                }
+                                if let Some(p) = req.pid {
+                                    if w.pid != p {
+                                        return false;
+                                    }
+                                }
+                                if let Some(ref t) = title_l {
+                                    if !w.title.to_ascii_lowercase().contains(t) {
+                                        return false;
+                                    }
+                                }
+                                if let Some(ref c) = class_l {
+                                    if !w.class_name.to_ascii_lowercase().contains(c) {
+                                        return false;
+                                    }
+                                }
+                                true
+                            })
+                            .collect()
+                    };
+                    let satisfied = if req.gone {
+                        matches.is_empty()
+                    } else {
+                        !matches.is_empty()
+                    };
+                    if satisfied {
+                        if let Some(first) = matches.first() {
+                            sb_arc.lock().last_top_hwnd = Some(first.hwnd);
+                        }
+                        return Ok(json!({
+                            "ok": true,
+                            "condition": "window",
+                            "gone": req.gone,
+                            "waited_ms": start.elapsed().as_millis() as u64,
+                            "windows": matches
+                        }));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "condition": "window",
+                            "gone": req.gone,
+                            "waited_ms": start.elapsed().as_millis() as u64,
+                            "windows": matches
+                        }));
+                    }
+                    thread::sleep(poll);
+                }
+            }
+            "ui" => {
+                let text_l = req.text_contains.as_deref().map(|s| s.to_ascii_lowercase());
+                let role_l = req.role.as_deref().map(|s| s.to_ascii_lowercase());
+                loop {
+                    let scan = self.scan_ui(&req.sandbox_id, req.hwnd, true, false, 1.0, false)?;
+                    let hits: Vec<_> = scan
+                        .elements
+                        .into_iter()
+                        .filter(|e| {
+                            if let Some(ref t) = text_l {
+                                if !e.text.to_ascii_lowercase().contains(t) {
+                                    return false;
+                                }
+                            }
+                            if let Some(ref r) = role_l {
+                                if e.role.to_ascii_lowercase() != *r {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect();
+                    let satisfied = if req.gone { hits.is_empty() } else { !hits.is_empty() };
+                    if satisfied {
+                        return Ok(json!({
+                            "ok": true,
+                            "condition": "ui",
+                            "gone": req.gone,
+                            "hwnd": scan.hwnd,
+                            "waited_ms": start.elapsed().as_millis() as u64,
+                            "elements": hits
+                        }));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "condition": "ui",
+                            "gone": req.gone,
+                            "waited_ms": start.elapsed().as_millis() as u64
+                        }));
+                    }
+                    thread::sleep(poll);
+                }
+            }
+            "visual_change" | "visual-change" => {
+                let base = {
+                    let sb = sb_arc.lock();
+                    sb.require_desktop()?.capture_rgba(req.hwnd.or(sb.last_top_hwnd))?
+                };
+                let threshold = req.threshold.max(0.0005);
+                loop {
+                    thread::sleep(poll);
+                    let cur = {
+                        let sb = sb_arc.lock();
+                        sb.require_desktop()?.capture_rgba(req.hwnd.or(sb.last_top_hwnd))?
+                    };
+                    let diff = base.diff_ratio(&cur);
+                    if diff >= threshold {
+                        let shot = if req.include_image {
+                            Some(self.screenshot_ext(
+                                &req.sandbox_id,
+                                req.hwnd,
+                                "window",
+                                req.downscale,
+                                None,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                            )?)
+                        } else {
+                            None
+                        };
+                        return Ok(json!({
+                            "ok": true,
+                            "condition": "visual_change",
+                            "diff_ratio": diff,
+                            "threshold": threshold,
+                            "waited_ms": start.elapsed().as_millis() as u64,
+                            "screenshot": shot
+                        }));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "condition": "visual_change",
+                            "diff_ratio": diff,
+                            "threshold": threshold,
+                            "waited_ms": start.elapsed().as_millis() as u64
+                        }));
+                    }
+                }
+            }
+            "idle" => {
+                let mut prev = {
+                    let sb = sb_arc.lock();
+                    sb.require_desktop()?.capture_rgba(req.hwnd.or(sb.last_top_hwnd))?
+                };
+                let threshold = req.threshold.max(0.0005);
+                let needed = req.stable_checks.max(1);
+                let mut streak = 0u32;
+                loop {
+                    thread::sleep(poll);
+                    let cur = {
+                        let sb = sb_arc.lock();
+                        sb.require_desktop()?.capture_rgba(req.hwnd.or(sb.last_top_hwnd))?
+                    };
+                    let diff = prev.diff_ratio(&cur);
+                    if diff <= threshold {
+                        streak += 1;
+                        if streak >= needed {
+                            return Ok(json!({
+                                "ok": true,
+                                "condition": "idle",
+                                "diff_ratio": diff,
+                                "stable_checks": streak,
+                                "waited_ms": start.elapsed().as_millis() as u64
+                            }));
+                        }
+                    } else {
+                        streak = 0;
+                    }
+                    prev = cur;
+                    if Instant::now() >= deadline {
+                        return Ok(json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "condition": "idle",
+                            "stable_checks": streak,
+                            "waited_ms": start.elapsed().as_millis() as u64
+                        }));
+                    }
+                }
+            }
+            "exit" => {
+                loop {
+                    let pids = sb_arc.lock().job.list_pids();
+                    let alive = match req.pid {
+                        Some(p) => pids.contains(&p),
+                        None => !pids.is_empty(),
+                    };
+                    if !alive {
+                        return Ok(json!({
+                            "ok": true,
+                            "condition": "exit",
+                            "pid": req.pid,
+                            "waited_ms": start.elapsed().as_millis() as u64
+                        }));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "condition": "exit",
+                            "pid": req.pid,
+                            "remaining_pids": pids,
+                            "waited_ms": start.elapsed().as_millis() as u64
+                        }));
+                    }
+                    thread::sleep(poll);
+                }
+            }
+            other => bail!("unsupported wait condition: {other}"),
+        }
+    }
+
+    pub fn computer_use(&self, args: &Value) -> Result<Value> {
+        let sandbox_id = args
+            .get("sandbox_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing required 'sandbox_id'"))?;
+        let coord_space = args
+            .get("coord_space")
+            .and_then(|v| v.as_str())
+            .unwrap_or("normalized_1000");
+        let observe = args
+            .get("observe")
+            .and_then(|v| v.as_str())
+            .unwrap_or("screenshot");
+        let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("window");
+        let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+        let grid_norm = args
+            .get("grid_normalized")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(coord_space.eq_ignore_ascii_case("normalized_1000"));
+        let show_cursor = args.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(true);
+        let downscale = args.get("downscale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let include_image = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let steps: Vec<Value> = if let Some(arr) = args.get("actions").and_then(|v| v.as_array()) {
+            arr.iter()
+                .map(|item| {
+                    let mut obj = item.clone();
+                    if let Some(m) = obj.as_object_mut() {
+                        m.entry("coord_space".to_string())
+                            .or_insert_with(|| json!(coord_space));
+                    }
+                    obj
+                })
+                .collect()
+        } else if args.get("action").and_then(|v| v.as_str()).is_some() {
+            let mut single = args.clone();
+            if let Some(m) = single.as_object_mut() {
+                m.entry("coord_space".to_string())
+                    .or_insert_with(|| json!(coord_space));
+            }
+            vec![single]
+        } else {
+            Vec::new()
+        };
+
+        let batch_res = if !steps.is_empty() {
+            self.batch(sandbox_id, &steps, false, downscale, false)?
+        } else {
+            json!({"ok": true, "completed_steps": 0, "results": []})
+        };
+
+        let mut out = json!({
+            "ok": batch_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+            "sandbox_id": sandbox_id,
+            "coord_space": coord_space,
+            "batch": batch_res
+        });
+
+        match observe.to_ascii_lowercase().as_str() {
+            "screenshot" | "screen" => {
+                let hwnd = args.get("hwnd").and_then(|v| v.as_u64());
+                let shot = self.screenshot_ext(
+                    sandbox_id,
+                    hwnd,
+                    scope,
+                    downscale,
+                    None,
+                    false,
+                    grid,
+                    grid_norm,
+                    show_cursor,
+                    include_image,
+                )?;
+                out.as_object_mut()
+                    .unwrap()
+                    .insert("observation".into(), serde_json::to_value(shot)?);
+            }
+            "scan_ui" | "scan-ui" => {
+                let hwnd = args.get("hwnd").and_then(|v| v.as_u64());
+                let scan = self.scan_ui(sandbox_id, hwnd, true, true, downscale, include_image)?;
+                out.as_object_mut()
+                    .unwrap()
+                    .insert("observation".into(), serde_json::to_value(scan)?);
+            }
+            _ => {}
+        }
+        Ok(out)
     }
 
     pub fn batch(
@@ -1048,8 +1990,9 @@ impl SandboxManager {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let step_res: Result<Value> = match action.as_str() {
-                "click" | "double_click" | "dblclick" | "right_click" | "middle_click"
-                | "move" | "down" | "up" | "drag" | "scroll" => {
+                "click" | "double_click" | "dblclick" | "triple_click" | "right_click"
+                | "middle_click" | "move" | "hover" | "down" | "up" | "drag" | "scroll"
+                | "hscroll" => {
                     let req = MouseRequest {
                         sandbox_id: sandbox_id.to_string(),
                         action: action.clone(),
@@ -1060,9 +2003,22 @@ impl SandboxManager {
                         to_tag: step.get("to_tag").and_then(|v| v.as_u64()).map(|n| n as usize),
                         to_x: step.get("to_x").and_then(|v| v.as_i64()).map(|n| n as i32),
                         to_y: step.get("to_y").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        coord_space: step
+                            .get("coord_space")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pixel")
+                            .to_string(),
+                        button: step.get("button").and_then(|v| v.as_str()).map(String::from),
+                        direction: step.get("direction").and_then(|v| v.as_str()).map(String::from),
+                        clicks: step.get("clicks").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        dwell_ms: step.get("dwell_ms").and_then(|v| v.as_u64()),
                         steps: step.get("steps").and_then(|v| v.as_u64()).unwrap_or(8) as u32,
                         delta: step.get("delta").and_then(|v| v.as_i64()).map(|n| n as i32),
-                        button_mode: step.get("button_mode").and_then(|v| v.as_str()).unwrap_or("post").to_string(),
+                        button_mode: step
+                            .get("button_mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("post")
+                            .to_string(),
                         modifiers: step
                             .get("modifiers")
                             .and_then(|v| v.as_array())
@@ -1072,7 +2028,7 @@ impl SandboxManager {
                     };
                     self.mouse(&req)
                 }
-                "type" | "type_text" | "key" | "press_key" | "hotkey" => {
+                "type" | "type_text" | "key" | "press_key" | "key_down" | "key_up" | "hotkey" => {
                     let req = KeyboardRequest {
                         sandbox_id: sandbox_id.to_string(),
                         action: action.clone(),
@@ -1081,6 +2037,9 @@ impl SandboxManager {
                         text: step.get("text").and_then(|v| v.as_str()).map(String::from),
                         key: step.get("key").and_then(|v| v.as_str()).map(String::from),
                         hotkey: step.get("hotkey").and_then(|v| v.as_str()).map(String::from),
+                        repeat: step.get("repeat").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                        clear_first: step.get("clear_first").and_then(|v| v.as_bool()).unwrap_or(false),
+                        char_delay_ms: step.get("char_delay_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                         post_delay_ms: step.get("post_delay_ms").and_then(|v| v.as_u64()).unwrap_or(30),
                     };
                     self.keyboard(&req)
@@ -1089,6 +2048,42 @@ impl SandboxManager {
                     let ms = step.get("ms").and_then(|v| v.as_u64()).unwrap_or(200).min(15_000);
                     thread::sleep(Duration::from_millis(ms));
                     Ok(json!({"ok": true, "action": "wait", "ms": ms}))
+                }
+                "wait_for" => {
+                    let mut wv = step.clone();
+                    if let Some(m) = wv.as_object_mut() {
+                        m.insert("sandbox_id".into(), json!(sandbox_id));
+                    }
+                    let req: WaitRequest = serde_json::from_value(wv)?;
+                    self.wait_for(&req)
+                }
+                "clipboard_set" | "clipboard_get" | "clipboard_clear" | "clipboard_paste"
+                | "clipboard_copy_control" => {
+                    let op = action.strip_prefix("clipboard_").unwrap_or("get").to_string();
+                    self.clipboard_op(&ClipboardRequest {
+                        sandbox_id: sandbox_id.to_string(),
+                        op,
+                        text: step.get("text").and_then(|v| v.as_str()).map(String::from),
+                        hwnd: step.get("hwnd").and_then(|v| v.as_u64()),
+                        tag: step.get("tag").and_then(|v| v.as_u64()).map(|n| n as usize),
+                    })
+                }
+                "window_focus" | "window_move" | "window_resize" | "window_set_bounds"
+                | "window_minimize" | "window_maximize" | "window_restore" | "window_close"
+                | "window_info" | "window_find" | "window_read_text" => {
+                    let op = action.strip_prefix("window_").unwrap_or("info").to_string();
+                    self.window_op(&WindowOpRequest {
+                        sandbox_id: sandbox_id.to_string(),
+                        op,
+                        hwnd: step.get("hwnd").and_then(|v| v.as_u64()),
+                        title_contains: step.get("title_contains").and_then(|v| v.as_str()).map(String::from),
+                        class_name: step.get("class_name").and_then(|v| v.as_str()).map(String::from),
+                        pid: step.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        x: step.get("x").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        y: step.get("y").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        w: step.get("w").and_then(|v| v.as_i64()).map(|n| n as i32),
+                        h: step.get("h").and_then(|v| v.as_i64()).map(|n| n as i32),
+                    })
                 }
                 "scan_ui" => {
                     let hwnd = step.get("hwnd").and_then(|v| v.as_u64());
@@ -1099,7 +2094,11 @@ impl SandboxManager {
                 "screenshot" => {
                     let hwnd = step.get("hwnd").and_then(|v| v.as_u64());
                     let annotate = step.get("annotate").and_then(|v| v.as_bool()).unwrap_or(false);
-                    self.screenshot(sandbox_id, hwnd, downscale, None, annotate, false)
+                    let scope = step.get("scope").and_then(|v| v.as_str()).unwrap_or("window");
+                    let grid = step.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let grid_norm = step.get("grid_normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let show_cursor = step.get("show_cursor").and_then(|v| v.as_bool()).unwrap_or(false);
+                    self.screenshot_ext(sandbox_id, hwnd, scope, downscale, None, annotate, grid, grid_norm, show_cursor, false)
                         .and_then(|r| Ok(serde_json::to_value(r)?))
                 }
                 other => Err(anyhow!("unsupported batch action '{other}' at step {idx}")),
@@ -1224,6 +2223,16 @@ impl SandboxManager {
     }
 }
 
+impl Drop for SandboxManager {
+    fn drop(&mut self) {
+        let map = self.sandboxes.get_mut();
+        for (_, sb_arc) in map.drain() {
+            sb_arc.lock().job.terminate_all(1);
+            drop(sb_arc);
+        }
+    }
+}
+
 impl Default for SandboxManager {
     fn default() -> Self {
         Self::new()
@@ -1234,15 +2243,15 @@ impl Default for SandboxManager {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_software_render_env_injection_and_append() {
-        let mut req_env = HashMap::new();
-        req_env.insert("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".into(), "--lang=zh-CN".into());
-        let req = CreateSandboxRequest {
-            name: Some("sw_test".into()),
+    fn mk_req(name: &str, project: Option<&str>, tags: Vec<&str>) -> CreateSandboxRequest {
+        CreateSandboxRequest {
+            name: Some(name.into()),
+            project: project.map(String::from),
+            tags: tags.into_iter().map(String::from).collect(),
+            reuse_if_exists: false,
             cwd: None,
             root_dir: None,
-            mode: SandboxMode::Desktop,
+            mode: SandboxMode::Offscreen,
             ui_limits: true,
             memory_limit_mb: None,
             process_limit: None,
@@ -1252,10 +2261,18 @@ mod tests {
             isolate_appdata: false,
             software_render: true,
             cargo_jobs: 2,
-            env: req_env,
-        };
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_software_render_env_injection_and_append() {
+        let mut req = mk_req("sw_test", Some("demo"), vec!["gpu"]);
+        req.env.insert("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".into(), "--lang=zh-CN".into());
         let dirs = SandboxDirs::from_root(&PathBuf::from(r"C:\tmp\sb_sw_test"));
-        let env = build_env_map(&req, &dirs);
+        let env = build_env_map("sb_1234", "sw_test", &req, &dirs);
+        assert_eq!(env.get("SANDBOX_MCP_ID").map(String::as_str), Some("sb_1234"));
+        assert_eq!(env.get("SANDBOX_MCP_PROJECT").map(String::as_str), Some("demo"));
         assert_eq!(env.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str), Some("1"));
         assert_eq!(env.get("QT_OPENGL").map(String::as_str), Some("software"));
         assert_eq!(env.get("QT_QUICK_BACKEND").map(String::as_str), Some("software"));
@@ -1265,6 +2282,90 @@ mod tests {
         assert!(wv.contains("--lang=zh-CN"));
         assert!(wv.contains("--disable-gpu"));
         assert!(wv.contains("--use-angle=swiftshader"));
+    }
+
+    #[test]
+    fn test_multi_sandbox_resolve_filter_parallel_and_clipboard() {
+        let mgr = SandboxManager::new();
+        let a = mgr.create(mk_req("shared", Some("alpha"), vec!["ci"])).unwrap();
+        let b = mgr.create(mk_req("shared", Some("beta"), vec!["dev"])).unwrap();
+
+        // Ambiguous bare name should error
+        assert!(mgr.resolve_sb("shared").is_err());
+        // project/name and id resolve cleanly
+        assert_eq!(mgr.resolve_sb("alpha/shared").unwrap().lock().id, a.sandbox_id);
+        assert_eq!(mgr.resolve_sb(&b.sandbox_id).unwrap().lock().id, b.sandbox_id);
+
+        // Reuse existing
+        let mut reuse_req = mk_req("shared", Some("alpha"), vec!["ci"]);
+        reuse_req.reuse_if_exists = true;
+        assert_eq!(mgr.create(reuse_req).unwrap().sandbox_id, a.sandbox_id);
+
+        // Filtering
+        assert_eq!(mgr.list_filtered(Some("alpha"), None, None).len(), 1);
+        assert_eq!(mgr.list_filtered(None, Some("dev"), None).len(), 1);
+        assert_eq!(mgr.list_filtered(None, None, Some(SandboxMode::Offscreen)).len(), 2);
+
+        // Isolated virtual clipboard
+        mgr.clipboard_op(&ClipboardRequest {
+            sandbox_id: a.sandbox_id.clone(),
+            op: "set".into(),
+            text: Some("alpha_clip".into()),
+            hwnd: None,
+            tag: None,
+        }).unwrap();
+        mgr.clipboard_op(&ClipboardRequest {
+            sandbox_id: b.sandbox_id.clone(),
+            op: "set".into(),
+            text: Some("beta_clip".into()),
+            hwnd: None,
+            tag: None,
+        }).unwrap();
+        let ca = mgr.clipboard_op(&ClipboardRequest {
+            sandbox_id: a.sandbox_id.clone(),
+            op: "get".into(),
+            text: None,
+            hwnd: None,
+            tag: None,
+        }).unwrap();
+        let cb = mgr.clipboard_op(&ClipboardRequest {
+            sandbox_id: b.sandbox_id.clone(),
+            op: "get".into(),
+            text: None,
+            hwnd: None,
+            tag: None,
+        }).unwrap();
+        assert_eq!(ca["text"].as_str(), Some("alpha_clip"));
+        assert_eq!(cb["text"].as_str(), Some("beta_clip"));
+
+        // Parallel execution across 3 ephemeral sandboxes
+        let tasks = (0..3)
+            .map(|i| ParallelTaskSpec {
+                task_id: Some(format!("p_{i}")),
+                sandbox_id: None,
+                create: Some(mk_req(&format!("ep_{i}"), Some("par"), vec!["test"])),
+                cmd: vec!["cmd".into(), "/c".into(), format!("echo ok_{i}_%SANDBOX_MCP_PROJECT%")],
+                cwd: None,
+                timeout_ms: 15_000,
+                max_output_bytes: 4096,
+                env: HashMap::new(),
+                destroy_after: Some(true),
+            })
+            .collect();
+        let par = mgr.parallel_exec(tasks, 3, false).unwrap();
+        assert!(par.ok);
+        assert_eq!(par.succeeded, 3);
+        for (i, r) in par.results.iter().enumerate() {
+            assert!(r.stdout.contains(&format!("ok_{i}_par")));
+        }
+
+        // Destroy by project and all
+        let d_alpha = mgr.destroy_many(None, None, Some("alpha"), false, true).unwrap();
+        assert_eq!(d_alpha["destroyed_count"].as_u64(), Some(1));
+        assert_eq!(mgr.list().len(), 1);
+        let d_all = mgr.destroy_many(None, None, None, true, true).unwrap();
+        assert_eq!(d_all["destroyed_count"].as_u64(), Some(1));
+        assert!(mgr.list().is_empty());
     }
 
     #[test]
