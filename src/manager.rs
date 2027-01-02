@@ -8,6 +8,7 @@ use crate::models::{
     ParallelTaskSpec, PriorityLevel, SandboxDirs, SandboxMode, SandboxSummary, ScanUiResult,
     WaitRequest, WindowInfo, WindowOpRequest,
 };
+use crate::win32_audio::{AudioGuardStats, AudioMuteGuard};
 use crate::win32_desk::{HiddenDesktop, KeyboardEventSpec, MouseEventSpec, WindowOpSpec};
 use crate::win32_job::SandboxJob;
 use anyhow::{anyhow, bail, Context, Result};
@@ -221,6 +222,28 @@ fn build_env_map(
         set(&mut map, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
     }
 
+    if req.mute_audio {
+        set(&mut map, "SANDBOX_MCP_MUTE_AUDIO", "1".into());
+        let has_sdl_audio = map.keys().any(|k| k.eq_ignore_ascii_case("SDL_AUDIODRIVER"));
+        if !has_sdl_audio {
+            set(&mut map, "SDL_AUDIODRIVER", "dummy".into());
+        }
+        let existing_key = map
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"))
+            .cloned();
+        let mut combined = existing_key
+            .and_then(|k| map.get(&k).cloned())
+            .unwrap_or_default();
+        if !combined.split_whitespace().any(|tok| tok == "--mute-audio") {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str("--mute-audio");
+        }
+        set(&mut map, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", combined);
+    }
+
     map
 }
 
@@ -430,6 +453,7 @@ pub struct SandboxInstance {
     pub dpi_scale: Option<f64>,
     pub isolate_appdata: bool,
     pub software_render: bool,
+    pub mute_audio: bool,
     pub cwd: Option<String>,
     pub dirs: SandboxDirs,
     pub env_map: HashMap<String, String>,
@@ -437,7 +461,7 @@ pub struct SandboxInstance {
     pub last_used_at: String,
     pub virtual_clipboard: String,
     pub last_cursor: Option<(i32, i32)>,
-    pub job: SandboxJob,
+    pub job: Arc<SandboxJob>,
     pub desktop: Option<HiddenDesktop>,
     pub cached_tags: HashMap<usize, CachedTag>,
     pub last_top_hwnd: Option<u64>,
@@ -471,6 +495,7 @@ impl SandboxInstance {
             dpi_scale: self.dpi_scale,
             isolate_appdata: self.isolate_appdata,
             software_render: self.software_render,
+            mute_audio: self.mute_audio,
             cwd: self.cwd.clone(),
             dirs: self.dirs.clone(),
             created_at: self.created_at.clone(),
@@ -683,13 +708,19 @@ impl SandboxInstance {
 
 pub struct SandboxManager {
     sandboxes: Mutex<HashMap<String, Arc<Mutex<SandboxInstance>>>>,
+    audio_guard: AudioMuteGuard,
 }
 
 impl SandboxManager {
     pub fn new() -> Self {
         Self {
             sandboxes: Mutex::new(HashMap::new()),
+            audio_guard: AudioMuteGuard::new(),
         }
+    }
+
+    pub fn audio_guard_stats(&self) -> AudioGuardStats {
+        self.audio_guard.stats()
     }
 
     fn resolve_sb(&self, id_or_name: &str) -> Result<Arc<Mutex<SandboxInstance>>> {
@@ -745,6 +776,9 @@ impl SandboxManager {
             "touches_user_cursor": false,
             "touches_user_focus": false,
             "touches_user_clipboard": false,
+            "mutes_sandbox_audio_by_default": true,
+            "touches_user_audio_mixer_persistently": false,
+            "audio_guard": self.audio_guard.stats(),
             "active_sandboxes": summaries.len(),
             "supports_multi_sandbox": true,
             "supports_parallel_exec": true,
@@ -796,12 +830,13 @@ impl SandboxManager {
             None
         };
 
-        let job = SandboxJob::new(
+        let job = Arc::new(SandboxJob::new(
             req.ui_limits,
             req.mode == SandboxMode::Desktop,
             req.memory_limit_mb,
             req.process_limit,
-        )?;
+        )?);
+        let mute_audio = req.mute_audio;
 
         let env_map = build_env_map(&id, &name, &req, &dirs);
         let now = Utc::now().to_rfc3339();
@@ -817,6 +852,7 @@ impl SandboxManager {
             dpi_scale: req.dpi_scale,
             isolate_appdata: req.isolate_appdata,
             software_render: req.software_render,
+            mute_audio,
             cwd: req.cwd,
             dirs,
             env_map,
@@ -824,12 +860,15 @@ impl SandboxManager {
             last_used_at: now,
             virtual_clipboard: String::new(),
             last_cursor: None,
-            job,
+            job: job.clone(),
             desktop,
             cached_tags: HashMap::new(),
             last_top_hwnd: None,
         };
         let summary = inst.summary();
+        if mute_audio {
+            self.audio_guard.register_job(&id, job);
+        }
         self.sandboxes.lock().insert(id, Arc::new(Mutex::new(inst)));
         Ok(summary)
     }
@@ -885,6 +924,9 @@ impl SandboxManager {
             sb.job.terminate_all(1);
             sb.dirs.root.clone()
         };
+        // Give audio service a moment to notice process exit, then restore mixer state cleanly
+        thread::sleep(Duration::from_millis(40));
+        self.audio_guard.unregister_job(&resolved_id);
         // Explicit drop terminates Job Object and joins hidden desktop worker thread
         drop(sb_arc);
 
@@ -1031,6 +1073,7 @@ impl SandboxManager {
                                 dpi_scale: None,
                                 isolate_appdata: false,
                                 software_render: false,
+                                mute_audio: true,
                                 cargo_jobs: 2,
                                 env: HashMap::new(),
                             });
@@ -1153,7 +1196,11 @@ impl SandboxManager {
         let start = Instant::now();
         let (h_proc, h_thread, _pid, out_rd, err_rd) = {
             let sb = sb_arc.lock();
-            sb.spawn_process(cmd, cwd, extra_env, true, false)?
+            let res = sb.spawn_process(cmd, cwd, extra_env, true, false)?;
+            if sb.mute_audio {
+                self.audio_guard.notify_process_spawn();
+            }
+            res
         };
         let out_h = out_rd.unwrap() as usize;
         let err_h = err_rd.unwrap() as usize;
@@ -1205,6 +1252,9 @@ impl SandboxManager {
         let pid = {
             let sb = sb_arc.lock();
             let (h_proc, h_thread, pid, _, _) = sb.spawn_process(cmd, cwd, extra_env, false, true)?;
+            if sb.mute_audio {
+                self.audio_guard.notify_process_spawn();
+            }
             unsafe {
                 CloseHandle(h_thread);
                 CloseHandle(h_proc);
@@ -2226,8 +2276,9 @@ impl SandboxManager {
 impl Drop for SandboxManager {
     fn drop(&mut self) {
         let map = self.sandboxes.get_mut();
-        for (_, sb_arc) in map.drain() {
+        for (id, sb_arc) in map.drain() {
             sb_arc.lock().job.terminate_all(1);
+            self.audio_guard.unregister_job(&id);
             drop(sb_arc);
         }
     }
@@ -2260,9 +2311,27 @@ mod tests {
             dpi_scale: Some(1.25),
             isolate_appdata: false,
             software_render: true,
+            mute_audio: true,
             cargo_jobs: 2,
             env: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn test_mute_audio_env_hints() {
+        let req_muted = mk_req("m_on", Some("aud"), vec![]);
+        let dirs = SandboxDirs::from_root(&PathBuf::from(r"C:\tmp\sb_aud"));
+        let env_on = build_env_map("sb_a1", "m_on", &req_muted, &dirs);
+        assert_eq!(env_on.get("SANDBOX_MCP_MUTE_AUDIO").map(String::as_str), Some("1"));
+        assert_eq!(env_on.get("SDL_AUDIODRIVER").map(String::as_str), Some("dummy"));
+        assert!(env_on.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap().contains("--mute-audio"));
+
+        let mut req_unmuted = mk_req("m_off", Some("aud"), vec![]);
+        req_unmuted.mute_audio = false;
+        let env_off = build_env_map("sb_a2", "m_off", &req_unmuted, &dirs);
+        assert!(!env_off.contains_key("SANDBOX_MCP_MUTE_AUDIO"));
+        assert!(!env_off.contains_key("SDL_AUDIODRIVER"));
+        assert!(!env_off.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap().contains("--mute-audio"));
     }
 
     #[test]

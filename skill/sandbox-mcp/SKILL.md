@@ -3,24 +3,24 @@ name: sandbox-mcp
 description: Lightweight Rust Windows hidden-desktop & Job Object UI-isolated multi-sandbox & Computer Use MCP server + CLI daemon (`sandbox-mcp` v0.2.0). Use whenever running parallel isolated builds/tests across projects, launching desktop GUIs, capturing composite hidden-desktop screenshots, or performing zero-interference mouse/keyboard/window/clipboard Computer Use without disturbing the user's cursor, focus, or clipboard.
 ---
 
-# `sandbox-mcp` Skill (v0.2.0)
+# `sandbox-mcp` Skill (v0.2.1)
 
 Rust workspace binaries (`zero console popup`, offline-built):
 - `G:\xiaogongjv\sandbox-mcp\target\release\sandbox-mcp.exe`
 - `G:\xiaogongjv\sandbox-mcp\target\release\sandbox_gl_mirror.dll` (optional OpenGL/WGL framebuffer mirror loaded in `software_render: true` mode)
 
 Repo: https://github.com/yaoming00268/sandbox-mcp
-Release asset: `sandbox-mcp-v0.2.0-win64.zip`
+Release asset: `sandbox-mcp-v0.2.1-win64.zip`
 MCP server name: `sandbox-mcp` (19 tools, registered in `~/.gemini/config/mcp_config.json`).
 
-**Zero-interference guarantee**: Uses Win32 Job Objects (`KILL_ON_JOB_CLOSE` + UI restrictions) and private hidden desktops (`CreateDesktopW` + `SetThreadDesktop`). NEVER calls `SetCursorPos`, `SendInput`, `mouse_event`, `keybd_event`, `SetForegroundWindow`, `SwitchDesktop`, `BitBlt(GetDC)`, or `OpenClipboard`.
+**Zero-interference guarantee**: Uses Win32 Job Objects (`KILL_ON_JOB_CLOSE` + UI restrictions), private hidden desktops (`CreateDesktopW` + `SetThreadDesktop`), and a real-time **WASAPI per-PID audio mute guard** (mutes all sandbox audio on host speakers by default; skips System Sounds / PID 0; restores original mixer state cleanly on process exit/destroy). NEVER calls `SetCursorPos`, `SendInput`, `mouse_event`, `keybd_event`, `SetForegroundWindow`, `SwitchDesktop`, `BitBlt(GetDC)`, or `OpenClipboard`.
 
 ## 19 MCP Tools
 
 | Category | Tool | Purpose |
 | --- | --- | --- |
 | Lifecycle & Parallelism | `sandbox_status` | Engine health, active sandboxes, v0.2.0 capability flags |
-| | `sandbox_create` | Create sandbox (`mode`: `desktop`\|`offscreen`\|`console`, `project`, `tags`, `reuse_if_exists`, `use_win_fonts`, `dpi_scale`, `software_render`, `isolate_appdata`, `memory_limit_mb`, `process_limit`, `cargo_jobs`, `env`) |
+| | `sandbox_create` | Create sandbox (`mode`: `desktop`\|`offscreen`\|`console`, `project`, `tags`, `reuse_if_exists`, `use_win_fonts`, `dpi_scale`, `software_render`, `mute_audio` default `true`, `isolate_appdata`, `memory_limit_mb`, `process_limit`, `cargo_jobs`, `env`) |
 | | `sandbox_list` | List active sandboxes (filter by `project`, `tag`, `mode`) |
 | | `sandbox_destroy` | Destroy by `sandbox_id`, `sandbox_ids[]`, `project`, or `all` (`remove_files`) |
 | | `sandbox_exec` | Synchronous command inside Job Object with timeout & concurrent pipe draining |

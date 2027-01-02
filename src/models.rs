@@ -67,6 +67,10 @@ pub struct CreateSandboxRequest {
     /// OpenGL/glow/WebView2 apps can render non-white frames on a hidden desktop.
     #[serde(default)]
     pub software_render: bool,
+    /// Mute audio output of sandboxed processes on the user's desktop (WASAPI per-PID
+    /// mute + WebView2/SDL env hints). Restores Windows mixer state on exit/destroy.
+    #[serde(default = "default_true")]
+    pub mute_audio: bool,
     #[serde(default = "default_cargo_jobs")]
     pub cargo_jobs: u32,
     #[serde(default)]
@@ -140,6 +144,7 @@ pub struct SandboxSummary {
     pub dpi_scale: Option<f64>,
     pub isolate_appdata: bool,
     pub software_render: bool,
+    pub mute_audio: bool,
     pub cwd: Option<String>,
     pub dirs: SandboxDirs,
     pub created_at: String,

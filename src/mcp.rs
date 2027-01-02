@@ -42,6 +42,7 @@ fn tool_definitions() -> Value {
                     "dpi_scale": { "type": "number" },
                     "isolate_appdata": { "type": "boolean", "default": false },
                     "software_render": { "type": "boolean", "default": false },
+                    "mute_audio": { "type": "boolean", "default": true, "description": "Mute audio output of processes inside this sandbox on the host desktop (WASAPI per-PID mute + WebView2/SDL hints; restores Windows mixer state cleanly on exit)." },
                     "cargo_jobs": { "type": "integer", "default": 4 },
                     "env": { "type": "object" }
                 },

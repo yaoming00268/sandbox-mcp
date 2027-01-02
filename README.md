@@ -1,11 +1,17 @@
-# sandbox-mcp (v0.2.0)
+# sandbox-mcp (v0.2.1)
 
-轻量级 Rust **MCP Server + 本地 TCP Daemon + 全功能 CLI**，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中**并行运行多沙箱/多项目测试**并执行**完整零干扰 Computer Use**，**全程零弹窗、零抢焦点、零鼠标漂移、零宿主机剪贴板污染**。
+轻量级 Rust **MCP Server + 本地 TCP Daemon + 全功能 CLI**，基于 **Win32 私有隐藏桌面 (`CreateDesktopW` + `SetThreadDesktop`) + Job Object 全量 UI 限制 + WASAPI 按进程实时静音守卫**，让 AI Agent 在 Windows 11 家庭版（无需 Hyper-V `WindowsSandbox.exe`）中**并行运行多沙箱/多项目测试**并执行**完整零干扰 Computer Use**，**全程零弹窗、零抢焦点、零鼠标漂移、零宿主机剪贴板污染、默认静音不打扰宿主机音频**。
 
 - 仓库：https://github.com/yaoming00268/sandbox-mcp
-- 发布包：`sandbox-mcp-v0.2.0-win64.zip`（含 `sandbox-mcp.exe`、`sandbox_gl_mirror.dll`、`install.ps1` 及完整 Skill 包）
+- 发布包：`sandbox-mcp-v0.2.1-win64.zip`（含 `sandbox-mcp.exe`、`sandbox_gl_mirror.dll`、`install.ps1` 及完整 Skill 包）
 
-## v0.2.0 核心升级
+## v0.2.1 修复与核心特性
+
+0. **沙箱音频默认静音（v0.2.1 新增修复）**：
+   - 新增 OS 级 **WASAPI 按 PID 实时静音守卫**（[src/win32_audio.rs](src/win32_audio.rs)）：监听所有活跃渲染设备的 `IAudioSessionNotification::OnSessionCreated` 并配合启动突发巡检，自动将沙箱 Job Object 内所有进程（含子进程）的音频会话静音；
+   - 跳过 `System Sounds` / PID 0，绝不影响宿主机系统音效与其它应用；进程退出或销毁沙箱时**自动还原原始 `mute` 状态与 `grouping param`**，不会在 Windows 音量合成器 `PolicyConfig\PropertyStore` 中永久留下静音记录；
+   - 同时注入 `SANDBOX_MCP_MUTE_AUDIO=1`、`SDL_AUDIODRIVER=dummy`（未自定义时）以及 WebView2 `--mute-audio` 参数；
+   - 如确需放开声音，可在 `sandbox_create` 中传入 `mute_audio: false` 或 CLI 传入 `--unmute-audio`。
 
 1. **多沙箱并行与项目级隔离**：
    - `sandbox_create` 新增 `project`、`tags`、`reuse_if_exists`，按 `sandbox_id`、`project/name` 或唯一 `name` 寻址；
@@ -30,7 +36,7 @@
 | 分类 | 工具 | 作用 |
 | --- | --- | --- |
 | 生命周期与并行 | `sandbox_status` | 引擎健康状态、活跃沙箱及零干扰标志 |
-| | `sandbox_create` | 创建隔离沙箱（支持 `project`、`tags`、`reuse_if_exists`、`software_render` 等） |
+| | `sandbox_create` | 创建隔离沙箱（支持 `project`、`tags`、`reuse_if_exists`、`software_render`、`mute_audio` 默认 `true` 等） |
 | | `sandbox_list` | 列出活跃沙箱（支持按 `project` / `tag` / `mode` 过滤） |
 | | `sandbox_destroy` | 销毁单个、多个、整项目或全部沙箱 |
 | | `sandbox_exec` | 同步执行命令（超时、双管道并发排空） |
@@ -99,5 +105,6 @@ cargo test --workspace --offline
 ## 安全与已知边界
 
 - 已彻底移除会在隐藏桌面下误读宿主机像素的 `BitBlt(GetDC(hwnd))` 回退；
+- 默认开启 `mute_audio: true`（WASAPI 按 PID 实时静音 + WebView2/SDL 提示，退出时还原音量合成器状态）；如需有声测试请显式传 `mute_audio: false` 或 `--unmute-audio`；
 - Job Object UI 限制阻止沙箱内进程访问宿主机剪贴板，请使用 `sandbox_clipboard` 或 `sandbox_keyboard(action="type")`；
 - 硬件 OpenGL / `glow` / WebView2 窗口若在隐藏桌面出现纯白客户区，请创建沙箱时启用 `software_render: true`（或 `--software-render`），自动启用 Mesa/SwiftShader 与同目录 `sandbox_gl_mirror.dll`。

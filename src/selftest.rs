@@ -8,7 +8,8 @@
 //! and `GetForegroundWindow`, destroys the sandbox, and verifies zero orphans.
 
 use crate::manager::SandboxManager;
-use crate::models::{CreateSandboxRequest, KeyboardRequest, MouseRequest, SandboxMode};
+use crate::models::{CreateSandboxRequest, MouseRequest, SandboxMode};
+use crate::win32_audio;
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::ffi::OsStr;
@@ -201,6 +202,95 @@ pub fn run_gui_fixture(state_file: &str) -> Result<()> {
     Ok(())
 }
 
+#[repr(C)]
+struct WaveFormatEx {
+    w_format_tag: u16,
+    n_channels: u16,
+    n_samples_per_sec: u32,
+    n_avg_bytes_per_sec: u32,
+    n_block_align: u16,
+    w_bits_per_sample: u16,
+    cb_size: u16,
+}
+
+#[repr(C)]
+struct WaveHdr {
+    lp_data: *mut u8,
+    dw_buffer_length: u32,
+    dw_bytes_recorded: u32,
+    dw_user: usize,
+    dw_flags: u32,
+    dw_loops: u32,
+    lp_next: *mut WaveHdr,
+    reserved: usize,
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn waveOutOpen(
+        phwo: *mut *mut std::ffi::c_void,
+        u_device_id: u32,
+        pwfx: *const WaveFormatEx,
+        dw_callback: usize,
+        dw_instance: usize,
+        fdw_open: u32,
+    ) -> u32;
+    fn waveOutPrepareHeader(hwo: *mut std::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutWrite(hwo: *mut std::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutReset(hwo: *mut std::ffi::c_void) -> u32;
+    fn waveOutUnprepareHeader(hwo: *mut std::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutClose(hwo: *mut std::ffi::c_void) -> u32;
+}
+
+/// Opens the default render device via WinMM and plays an all-zero (silent) PCM
+/// buffer so Windows creates a real active WASAPI render session under this PID
+/// with zero audible sound even before the mute notification arrives.
+pub fn run_audio_fixture(duration_ms: u64) -> Result<()> {
+    let clamped_ms = duration_ms.clamp(200, 10_000);
+    let sample_rate: u32 = 44_100;
+    let wfx = WaveFormatEx {
+        w_format_tag: 1, // WAVE_FORMAT_PCM
+        n_channels: 1,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: sample_rate * 2,
+        n_block_align: 2,
+        w_bits_per_sample: 16,
+        cb_size: 0,
+    };
+    let sample_count = ((sample_rate as u64) * clamped_ms / 1000) as usize;
+    let mut pcm = vec![0u8; sample_count * 2]; // all zeros = complete silence
+
+    let mut hwo: *mut std::ffi::c_void = std::ptr::null_mut();
+    // WAVE_MAPPER = 0xFFFF_FFFF, CALLBACK_NULL = 0
+    let rc = unsafe { waveOutOpen(&mut hwo, 0xFFFF_FFFF, &wfx, 0, 0, 0) };
+    if rc != 0 || hwo.is_null() {
+        // Headless machines without audio render devices simply exit cleanly.
+        return Ok(());
+    }
+
+    let mut hdr = WaveHdr {
+        lp_data: pcm.as_mut_ptr(),
+        dw_buffer_length: pcm.len() as u32,
+        dw_bytes_recorded: 0,
+        dw_user: 0,
+        dw_flags: 0,
+        dw_loops: 0,
+        lp_next: std::ptr::null_mut(),
+        reserved: 0,
+    };
+    let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+    unsafe {
+        if waveOutPrepareHeader(hwo, &mut hdr, hdr_sz) == 0 {
+            let _ = waveOutWrite(hwo, &mut hdr, hdr_sz);
+            std::thread::sleep(std::time::Duration::from_millis(clamped_ms));
+            let _ = waveOutReset(hwo);
+            let _ = waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
+        }
+        let _ = waveOutClose(hwo);
+    }
+    Ok(())
+}
+
 pub fn run_selftest() -> Result<serde_json::Value> {
     let mut pt_before = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt_before) };
@@ -223,6 +313,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         dpi_scale: None,
         isolate_appdata: false,
         software_render: false,
+        mute_audio: true,
         cargo_jobs: 2,
         env: Default::default(),
     })?;
@@ -395,6 +486,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
                 dpi_scale: None,
                 isolate_appdata: false,
                 software_render: false,
+                mute_audio: true,
                 cargo_jobs: 2,
                 env: Default::default(),
             }),
@@ -424,6 +516,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
                 dpi_scale: None,
                 isolate_appdata: false,
                 software_render: false,
+                mute_audio: true,
                 cargo_jobs: 2,
                 env: Default::default(),
             }),
@@ -441,6 +534,62 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         && par_res.results.iter().any(|r| r.stdout.contains("beta:proj_beta"))
         && mgr.list().is_empty();
 
+    // Real silent WASAPI audio session mute verification (default mute_audio=true)
+    let aud_sb = mgr.create(CreateSandboxRequest {
+        name: Some("audio_selftest".into()),
+        project: Some("selftest_audio".into()),
+        tags: vec!["audio".into()],
+        reuse_if_exists: false,
+        cwd: None,
+        root_dir: None,
+        mode: SandboxMode::Offscreen,
+        ui_limits: true,
+        memory_limit_mb: Some(256),
+        process_limit: Some(8),
+        priority: crate::models::PriorityLevel::BelowNormal,
+        use_win_fonts: true,
+        dpi_scale: None,
+        isolate_appdata: false,
+        software_render: false,
+        mute_audio: true,
+        cargo_jobs: 2,
+        env: Default::default(),
+    })?;
+    let aud_launch = mgr.launch(
+        &aud_sb.sandbox_id,
+        &[exe, "selftest-audio".into(), "1400".into()],
+        None,
+        0,
+        None,
+    )?;
+    let aud_pid = aud_launch["pid"].as_u64().unwrap_or(0) as u32;
+    let mut audio_pid_muted = false;
+    let mut audio_endpoints = 0usize;
+    let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    while std::time::Instant::now() < poll_deadline {
+        let (muted, eps) = win32_audio::is_pid_muted(aud_pid);
+        audio_endpoints = audio_endpoints.max(eps);
+        if muted {
+            audio_pid_muted = true;
+            break;
+        }
+        if eps == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let _ = mgr.destroy(&aud_sb.sandbox_id, true)?;
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let audio_stats = mgr.audio_guard_stats();
+    let audio_mute_passed = if audio_endpoints > 0 {
+        audio_pid_muted
+            && audio_stats.muted_sessions_total >= 1
+            && audio_stats.currently_muted_sessions == 0
+            && audio_stats.restored_sessions_total >= 1
+    } else {
+        true
+    };
+
     let mut pt_after = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt_after) };
     let fg_after = unsafe { GetForegroundWindow() } as usize as u64;
@@ -452,6 +601,7 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         && wait_win["ok"].as_bool().unwrap_or(false)
         && win_resize["ok"].as_bool().unwrap_or(false)
         && parallel_passed
+        && audio_mute_passed
         && pt_before.x == pt_after.x
         && pt_before.y == pt_after.y
         && fg_before == fg_after;
@@ -479,6 +629,11 @@ pub fn run_selftest() -> Result<serde_json::Value> {
         "capture_method": after_shot.method,
         "parallel_passed": parallel_passed,
         "parallel_duration_ms": par_res.duration_ms,
+        "audio_mute_passed": audio_mute_passed,
+        "audio_endpoints_present": audio_endpoints > 0,
+        "audio_endpoints_count": audio_endpoints,
+        "audio_pid_muted_in_mixer": audio_pid_muted,
+        "audio_guard_stats": audio_stats,
         "active_sandboxes_after": mgr.list().len(),
         "cursor_before": [pt_before.x, pt_before.y],
         "cursor_after": [pt_after.x, pt_after.y],

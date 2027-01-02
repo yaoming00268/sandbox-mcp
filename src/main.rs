@@ -8,6 +8,7 @@ mod manager;
 mod mcp;
 mod models;
 mod selftest;
+mod win32_audio;
 mod win32_desk;
 mod win32_job;
 
@@ -23,6 +24,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
     let mut use_win_fonts = true;
     let mut dpi_scale: Option<f64> = None;
     let mut software_render = false;
+    let mut mute_audio = true;
     let mut timeout_ms = 300_000u64;
     let mut cmd_start = None;
 
@@ -61,6 +63,10 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
                 software_render = true;
                 i += 1;
             }
+            "--unmute-audio" => {
+                mute_audio = false;
+                i += 1;
+            }
             "--timeout-ms" if i + 1 < args.len() => {
                 timeout_ms = args[i + 1].parse().unwrap_or(timeout_ms);
                 i += 2;
@@ -76,7 +82,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
         .map(|s| args[s..].to_vec())
         .unwrap_or_default();
     if cmd.is_empty() {
-        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--project P] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] [--software-render] -- <command...>");
+        eprintln!("Usage: sandbox-mcp run [--mode offscreen|desktop|console] [--project P] [--cwd DIR] [--no-win-fonts] [--dpi 1.25] [--software-render] [--unmute-audio] -- <command...>");
         return Ok(2);
     }
 
@@ -97,6 +103,7 @@ fn run_oneshot_exec(args: &[String]) -> Result<i32> {
         dpi_scale,
         isolate_appdata: false,
         software_render,
+        mute_audio,
         cargo_jobs: 4,
         env: HashMap::new(),
     })?;
@@ -142,6 +149,13 @@ fn main() -> Result<()> {
                 .map(|s| s.as_str())
                 .unwrap_or("sandbox_selftest_state.json");
             selftest::run_gui_fixture(state_file)
+        }
+        "selftest-audio" => {
+            let duration_ms: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1200);
+            selftest::run_audio_fixture(duration_ms)
         }
         "run" => {
             let code = run_oneshot_exec(&args[2..])?;

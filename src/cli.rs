@@ -28,6 +28,7 @@ pub fn print_help(topic: Option<&str>) {
   --dpi SCALE               QT_SCALE_FACTOR (e.g. 1.25, 1.5)
   --isolate-appdata         Redirect APPDATA/LOCALAPPDATA inside sandbox
   --software-render         Enable Mesa/SwiftShader + sandbox_gl_mirror.dll
+  --unmute-audio            Allow sandbox audio on host speakers (muted by default)
   --cargo-jobs N            CARGO_BUILD_JOBS (default: 4)
   --env K=V                 Extra env var (repeatable)");
         }
@@ -204,6 +205,7 @@ pub fn dispatch(sub: &str, args: &[String]) -> Result<i32> {
                     "--dpi" if i + 1 < args.len() => { m.insert("dpi_scale".into(), json!(args[i + 1].parse::<f64>()?)); i += 2; }
                     "--isolate-appdata" => { m.insert("isolate_appdata".into(), json!(true)); i += 1; }
                     "--software-render" => { m.insert("software_render".into(), json!(true)); i += 1; }
+                    "--unmute-audio" => { m.insert("mute_audio".into(), json!(false)); i += 1; }
                     "--cargo-jobs" if i + 1 < args.len() => { m.insert("cargo_jobs".into(), json!(args[i + 1].parse::<u32>()?)); i += 2; }
                     "--env" if i + 1 < args.len() => {
                         let (k, v) = split_env_kv(&args[i + 1])?;

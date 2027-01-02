@@ -1,4 +1,4 @@
-# `sandbox-mcp` CLI & Localhost Daemon Reference (v0.2.0)
+# `sandbox-mcp` CLI & Localhost Daemon Reference (v0.2.1)
 
 Stateful CLI subcommands automatically start and talk to a lightweight localhost TCP daemon (`127.0.0.1`, default port `17892`, fallback ephemeral) whose connection info and random bearer token live at `%LOCALAPPDATA%\Temp\sandbox_mcp\daemon.json`.
 
@@ -20,6 +20,8 @@ sandbox-mcp.exe --help
 sandbox-mcp.exe status
 sandbox-mcp.exe selftest               # hidden desktop + CUA + parallel isolation test
 sandbox-mcp.exe run --mode offscreen --project demo --no-win-fonts --dpi 1.25 --software-render -- pytest -q
+# Opt out of default audio muting only when explicitly needed:
+sandbox-mcp.exe create --name media --mode desktop --unmute-audio
 ```
 
 ## 2. Multi-Sandbox Lifecycle & Parallel Execution
